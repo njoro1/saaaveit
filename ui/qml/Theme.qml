@@ -295,10 +295,12 @@ QtObject {
     readonly property int matrixLabelWidth: 72
     readonly property int matrixGap: 6
     readonly property int matrixCellHeight: comfortable ? 56 : 50
-    // Sticky sibling panels: download summary, library drawer.
-    readonly property int panelWidth: 340
+    // Sticky sibling panels: the download queue, library drawer. The queue is
+    // a little wider than the old summary so a row can carry its thumbnail,
+    // two lines of state and an action without starving the text.
+    readonly property int panelWidth: 372
     readonly property int drawerWidth: 320
-    // ``.dl{gap:28px}`` — the flow column and its sticky summary.
+    // ``.dl{gap:28px}`` — the flow column and its queue pane.
     readonly property int columnGap: 28
     // ``.libwrap{gap:18px}`` — the list and its drawer sit a step tighter than
     // the download flow, so the drawer reads as part of the list.

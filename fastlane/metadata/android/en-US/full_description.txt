@@ -1,0 +1,19 @@
+Saaaveit downloads a video and, in the same action, one subtitle track that the video offers. It is a small standalone Android app: paste a URL, inspect the formats and subtitle tracks the video host actually serves, pick a codec and resolution plus a subtitle track (or None - video only), then press Download.
+
+The video is saved first and the subtitle second. The two legs are independent: if the video leg fails, the subtitle leg still runs, and each leg reports its own result. A partial result is shown as partial and can be retried with only the missing leg. Downloads run strictly one at a time, in order. Failed or cancelled jobs offer Retry using the picks they were committed with.
+
+Library keeps your download history (capped at 200 entries), with actions to open a saved file or copy its URI. Settings lets you choose a save folder, filename template, default subtitle mode, theme, accent, comfortable spacing and reduced motion. The log can be exported from Settings.
+
+PRIVACY
+
+There is no account, no telemetry and no network endpoint beyond the video host itself. Your settings and download history stay on your device, and downloaded files stay on your device in the folder you choose. The app never uploads your files. There is no automatic background update check: Settings offers a manual "Check for updates" link to the GitHub Releases page instead.
+
+WHAT v1 DOES NOT INCLUDE
+
+This is the first Android release and it intentionally covers the core flow only. There is no command palette or quick-actions sheet on mobile - the desktop keyboard-shortcut palette has no mobile equivalent in v1. There is no CLI, no playlist browser and no subtitle language translation; you get only the tracks the host serves. Updates arrive with a new APK, not through a runtime code downloader.
+
+BUILD AND LICENCE
+
+The Android app is native Kotlin with a Jetpack Compose / Material 3 UI, built on NewPipeExtractor, OkHttp and ffmpeg. There is no WebView, no embedded Python and no remote engine. Saaaveit is free software licensed under GPLv3; the licence file and the third-party dependency register ship with the source. One signed APK is built for GitHub Releases and F-Droid; there is no Play Store build. You can get the signed APK from the GitHub Releases page or build from source.
+
+Requires Android 8.0 (API 26) or newer. Choose a save folder before the first download. On Android 13 and newer the app asks for notification permission so a running download can show its progress.

@@ -91,7 +91,27 @@ class TestUseInProcess:
     def test_frozen_uses_inprocess(self, monkeypatch):
         monkeypatch.delenv("YT_DLP_BIN", raising=False)
         monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(ytdlp, "_managed_exe", lambda: None)
         assert ytdlp.use_inprocess() is True
+
+    def test_managed_binary_beats_frozen_inprocess(self, monkeypatch, tmp_path):
+        exe = tmp_path / "yt-dlp.exe"
+        exe.write_bytes(b"x")
+        monkeypatch.delenv("YT_DLP_BIN", raising=False)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(ytdlp, "_managed_exe", lambda: str(exe))
+        assert ytdlp.use_inprocess() is False
+        assert ytdlp.yt_dlp_cmd() == [str(exe)]
+        assert ytdlp.yt_dlp_available() is True
+
+    def test_source_run_ignores_a_managed_binary(self, monkeypatch, tmp_path):
+        exe = tmp_path / "yt-dlp.exe"
+        exe.write_bytes(b"x")
+        monkeypatch.delenv("YT_DLP_INPROC", raising=False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        monkeypatch.setattr(ytdlp, "_managed_exe", lambda: str(exe))
+        assert ytdlp.use_inprocess() is False
+        assert exe not in ytdlp.yt_dlp_cmd()
 
     def test_explicit_binary_beats_frozen(self, monkeypatch, tmp_path):
         exe = tmp_path / "yt-dlp.exe"
@@ -228,6 +248,40 @@ class TestInProcessCapture:
         out = ytdlp.run_ytdlp_capture(["yt-dlp", "--dump-json", "URL"], timeout=30)
         assert json.loads(out)["title"] == "Test video"
 
+    def test_cancel_stops_the_capture_instead_of_ignoring_it(self, monkeypatch):
+        def handler(argv):
+            print("[info] still probing")
+            raise SystemExit(0)
+
+        module, _ = _fake_yt_dlp(handler)
+        monkeypatch.setitem(sys.modules, "yt_dlp", module)
+        monkeypatch.setenv("YT_DLP_INPROC", "1")
+
+        with pytest.raises(ytdlp.YtdlpCancelled):
+            ytdlp.run_ytdlp_capture(
+                ["yt-dlp", "--dump-json", "URL"], cancel_check=lambda: True)
+
+    def test_the_library_logger_is_a_cancel_point(self, monkeypatch):
+        module, _ = _fake_yt_dlp(lambda argv: None, info={"title": "Test"})
+
+        class CancellingProbe(module.YoutubeDL):
+            def extract_info(self, url, download=True, process=True):
+                self.opts["logger"].debug("checking formats")
+                return {"title": "Test"}
+
+        module.YoutubeDL = CancellingProbe
+        monkeypatch.setitem(sys.modules, "yt_dlp", module)
+        monkeypatch.setenv("YT_DLP_INPROC", "1")
+
+        checks = {"count": 0}
+
+        def cancel_check() -> bool:
+            checks["count"] += 1
+            return checks["count"] > 1
+
+        with pytest.raises(ytdlp.YtdlpCancelled):
+            ytdlp.dump_info_json("https://example.it/v", cancel_check=cancel_check)
+
     def test_failure_raises_with_output(self, monkeypatch):
         def handler(argv):
             print("ERROR: video unavailable")
@@ -274,6 +328,63 @@ class TestSubprocessRun:
         )
         assert rc != 0
         assert proc_ref["proc"].poll() is not None, "child should be gone"
+
+
+    def test_cancel_terminates_a_capture_child(self, monkeypatch):
+        monkeypatch.delenv("YT_DLP_INPROC", raising=False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+
+        with pytest.raises(ytdlp.YtdlpCancelled):
+            ytdlp.run_ytdlp_capture(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                timeout=30,
+                cancel_check=lambda: True,
+            )
+
+
+# --- the CLI route, taken when the app is not bundled ------------------------
+class TestCliProbe:
+    """``dump_info_json``'s other route: a real yt-dlp child, as a source run uses.
+
+    Every other probe test sets ``YT_DLP_INPROC``, which is precisely the branch
+    that hides this one — a ``NameError`` in the CLI path shipped green once.
+    """
+
+    def _as_child_process(self, monkeypatch):
+        script = (
+            "import json,sys;"
+            "print(json.dumps({'title': 'cli video', 'argv': sys.argv[1:]}))"
+        )
+        monkeypatch.setattr(ytdlp, "yt_dlp_cmd", lambda: [sys.executable, "-c", script])
+        monkeypatch.delenv("YT_DLP_INPROC", raising=False)
+        monkeypatch.delattr(sys, "frozen", raising=False)
+
+    def test_a_source_run_reads_metadata_through_the_cli(self, monkeypatch):
+        self._as_child_process(monkeypatch)
+        seen = json.loads(
+            ytdlp.dump_info_json("https://example.it/watch?v=abc", timeout=60))
+        assert seen["title"] == "cli video"
+        assert "--dump-json" in seen["argv"], seen["argv"]
+        assert "--no-playlist" in seen["argv"], seen["argv"]
+        assert "https://example.it/watch?v=abc" in seen["argv"], seen["argv"]
+
+    def test_a_flat_probe_enumerates_without_resolving_entries(self, monkeypatch):
+        self._as_child_process(monkeypatch)
+        seen = json.loads(ytdlp.dump_info_json(
+            "https://example.it/playlist", flat=True, timeout=60))
+        assert "--flat-playlist" in seen["argv"], seen["argv"]
+        assert "--dump-single-json" in seen["argv"], seen["argv"]
+        assert "--no-playlist" not in seen["argv"], seen["argv"]
+
+    def test_a_failing_child_is_reported_as_a_failure(self, monkeypatch):
+        self._as_child_process(monkeypatch)
+        monkeypatch.setattr(
+            ytdlp, "yt_dlp_cmd",
+            lambda: [sys.executable, "-c", "import sys; sys.stderr.write('nope\\n'); "
+                                          "sys.exit(1)"])
+        with pytest.raises(ytdlp.YtdlpFailed) as caught:
+            ytdlp.dump_info_json("https://example.it/watch?v=abc", timeout=60)
+        assert "nope" in caught.value.output, caught.value.output
 
 
 # --- integration with the modules that call it -------------------------------

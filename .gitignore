@@ -28,6 +28,10 @@ shots/
 # These live on the author's machine, not in a user's clone; README.md stays.
 *.md
 !README.md
+!THIRD_PARTY.md
+!BUILDING.md
+!SECURITY.md
+!android/qa/HARNESS.md
 Saaaveit — UI redesign.html
 
 # Editors
@@ -38,3 +42,18 @@ Saaaveit — UI redesign.html
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Device harness artifacts
+android/qa/.harness/
+
+# Android (see also android/.gitignore)
+.openclaude/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+
+# Personal reference material (not for redistribution)
+Beyond the Default*

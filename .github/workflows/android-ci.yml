@@ -1,0 +1,79 @@
+name: Android CI
+
+# ---------------------------------------------------------------------------
+# Android CI — compile + static analysis only (assembleDebug, detekt,
+# ktlintCheck, licenceCheck). The test suites are authored in-repo but run
+# locally / on device by maintainers; this workflow intentionally does not
+# execute them.
+# ---------------------------------------------------------------------------
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile-and-lint:
+    name: Compile + static analysis (no test execution)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          # Gradle dependency caching is handled by setup-gradle below;
+          # do not add a second cache here.
+
+      - name: Detect Gradle wrapper (owned by W0-F)
+        id: wrapper
+        shell: bash
+        run: |
+          if [ -f android/gradlew ] && [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "Gradle wrapper found; compile and static analysis will run."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Android build skipped::Gradle wrapper not present yet. W0-F owns android/gradlew; this workflow will build automatically once that contract lands."
+          fi
+
+      - name: Set up Gradle and dependency cache
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          # Basic caching is MIT-licensed and keeps the pipeline fully open
+          # source, matching the project's GPLv3 / F-Droid distribution model.
+          cache-provider: basic
+
+      # The ONLY Gradle invocation in this workflow. Compile + static analysis.
+      # No test, device or snapshot task is permitted here (see header note).
+      - name: Compile and static analysis
+        if: steps.wrapper.outputs.present == 'true'
+        working-directory: android
+        run: ./gradlew assembleDebug detekt ktlintCheck licenceCheck --no-daemon
+
+      - name: Upload assembled debug APK
+        if: steps.wrapper.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: saaaveit-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

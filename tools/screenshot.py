@@ -222,9 +222,8 @@ def main() -> int:
     bridge.dismissFailure()
 
     # A committed batch: one row saved, one in flight, one still waiting. The
-    # card is at the foot of the flow, so the shot scrolls down to it the way a
-    # user would after queueing a second video. ``ScrollView`` is the frame, not
-    # the scroller: the content offset belongs to the flickable inside it.
+    # queue is the page's right-hand pane now, so it stays visible while the
+    # flow scrolls; the shot still scrolls the form to show the whole flow.
     _seed_queue(bridge)
     _settle(app)          # the card's height is only real after a layout pass
     scroller = root.findChild(QQuickItem, "download.flowScroller")
@@ -241,8 +240,9 @@ def main() -> int:
     bridge.queueChanged.emit()
     bridge.downloadChanged.emit()
 
-    # Playlist mode: the card sits between step 1 and the format grid, with a
-    # range already applied and one row ticked by hand on top of it.
+    # Playlist mode: its own substep card below the source row, with a range
+    # already applied and one row ticked by hand on top of it. Reset the form
+    # scroller first — the batch shot above left it at the bottom.
     _real_video_inspection = bridge._start_video_inspection
     bridge._start_video_inspection = lambda url: None
     bridge._url = "https://www.youtube.com/watch?v=plfirst&list=PLdemo"
@@ -257,6 +257,8 @@ def main() -> int:
     }))
     bridge.applyPlaylistRange("1-3")
     bridge.setPlaylistChecked(3, True)
+    if lane is not None:
+        lane.setProperty("contentY", 0)
     _settle(app)
     _shoot(root, outdir, "playlist-card-dark")
     bridge.clearPlaylist()

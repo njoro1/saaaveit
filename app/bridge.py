@@ -35,7 +35,7 @@ from src import store, media_source
 from src.store import DEFAULT_FILENAME_TEMPLATE
 from src.ytdlp import yt_dlp_available
 
-from .workers import DownloadWorker, InfoWorker, PlaylistWorker
+from .workers import DownloadWorker, InfoWorker, PlaylistWorker, UpdateWorker
 from .thumbnail import cached_thumbnail
 from .queue import (
     CANCELLED,
@@ -213,9 +213,14 @@ class DownloaderBridge(QObject):
     downloadChanged = Signal()
     queueChanged = Signal()
     canDownloadChanged = Signal()
+    # A refused add (duplicate or full queue) is the one queue change that is
+    # not visible in the list, so the card needs the reason as an event.
+    queueRejected = Signal(str)
     historyChanged = Signal()
+    historySelectionChanged = Signal()
     themeChanged = Signal()
     readinessChanged = Signal()
+    ytdlpUpdateChanged = Signal()
     failureChanged = Signal()
     savedToast = Signal()
     dirtyChanged = Signal()
@@ -306,7 +311,12 @@ class DownloaderBridge(QObject):
         self._reduced_motion = False
         self._shortcuts_json = "{}"
         self._history: list[dict] = []
+        self._history_rows: list[dict] | None = None
         self._selected_history = -1
+        # Bound first, so the cache is dropped before any QML binding re-reads
+        # the list: ``historyChanged`` now means exactly one thing - the rows
+        # are stale and will be built again on the next read.
+        self.historyChanged.connect(self._invalidate_history_rows)
 
         self._status_message = "Ready."
         self._status_state = STATUS_READY
@@ -345,6 +355,36 @@ class DownloaderBridge(QObject):
         self._log_flush.setInterval(250)
         self._log_flush.timeout.connect(self._flush_log_text)
 
+        # Typing an address one character at a time used to start a fresh probe
+        # per keystroke, each superseding the last, so a short URL paid for
+        # several full yt-dlp runs. The setter restarts this instead of
+        # inspecting; anything that hands over a complete address (Paste, Enter,
+        # the Inspect button, the palette) calls `inspect` directly and stays
+        # immediate.
+        self._inspect_timer = QTimer(self)
+        self._inspect_timer.setSingleShot(True)
+        self._inspect_timer.setInterval(600)
+        self._inspect_timer.timeout.connect(self.inspect)
+
+        # Readiness answers with three disk probes, and QML re-reads the rows on
+        # any form change. Two of them (importing yt-dlp, hunting for ffmpeg)
+        # cannot change while the window is open, and the third takes only the
+        # folder as input, so both pairs are looked up once and reused. A
+        # mis-placed ffmpeg copy under a second thread is also something the
+        # hunt must not repeat.
+        self._ready_tools: tuple[bool, bool] | None = None
+        self._ready_output: tuple[str, bool] | None = None
+
+        # yt-dlp self-update: a silent, at-most-daily check on its own worker.
+        # The outcome is a readout on the Readiness row, never a modal prompt.
+        self._update_state = "idle"
+        self._update_version = ""
+        self._update_latest = ""
+        self._update_detail = ""
+        self._update_busy = False
+        self._update_pool = QThreadPool()
+        self._update_pool.setMaxThreadCount(1)
+
         self._load_persisted()
 
         # `canDownload` depends on both the inspected formats and the download
@@ -370,6 +410,7 @@ class DownloaderBridge(QObject):
             if self._theme_name not in ("dark", "light"):
                 self._theme_name = "dark"
             self._history = store.load_history(self._settings)
+            self._history_rows = None
             self._load_queue()
             for key, attr, cast in (
                 ("window/x", "_win_x", int),
@@ -396,17 +437,28 @@ class DownloaderBridge(QObject):
         ):
             self._settings.setValue(key, getattr(self, attr))
         store.save_history(self._settings, self._history)
+        store.save_queue(self._settings, self._queue_rows())
         self._settings.sync()
+
+    def _mark_store_dirty(self) -> None:
+        """Something worth keeping changed; let the save beat write it.
+
+        The history and the queue used to flush the whole store per change, so a
+        twenty-video batch cost twenty writes on the GUI thread. Settings
+        already coalesce through ``_save_timer``, and ``_persist_fields`` now
+        carries all three lists with it.
+        """
+        if not self._dirty:
+            self._dirty = True
+            self.dirtyChanged.emit()
+        self._save_timer.start()
 
     def _notify_form_changed(self) -> None:
         self.formChanged.emit()
         self.readinessChanged.emit()
         self._notify_picks_changed()
         if not self._loading:
-            if not self._dirty:
-                self._dirty = True
-                self.dirtyChanged.emit()
-            self._save_timer.start()
+            self._mark_store_dirty()
 
     def _notify_picks_changed(self) -> None:
         """Ask the primary button what it means now.
@@ -436,6 +488,32 @@ class DownloaderBridge(QObject):
         self._persist_fields()
         self._dirty = False
         self.dirtyChanged.emit()
+
+    @Slot()
+    def shutdown(self) -> None:
+        """Finish the debounced work before the event loop goes away.
+
+        Every beat above is a timer, and a timer that never fires is a value
+        never written: the last row of a finished download, a queue entry, the
+        window geometry. Cancelling first also stops the app from leaving a
+        yt-dlp child behind to finish a download nobody is watching.
+        """
+        self._inspect_timer.stop()
+        self._save_timer.stop()
+        self._download_flush.stop()
+        self._log_flush.stop()
+        workers = [w for w in (self._video_worker, self._sub_worker) if w is not None]
+        for worker in workers:
+            worker.cancel()
+        # Best effort, with a deadline: a worker parked in a silent network read
+        # is not worth holding the window open for.
+        self._download_pool.waitForDone(1500)
+        self.threadpool.waitForDone(500)
+        # ``cancel`` escalates on a timer this loop will no longer fire.
+        for worker in workers:
+            worker.kill_child()
+        self._persist_fields()
+        self._dirty = False
 
     @Property(bool, notify=dirtyChanged)
     def dirty(self) -> bool:
@@ -562,12 +640,16 @@ class DownloaderBridge(QObject):
         # A new URL invalidates everything we learned about the old one, and any
         # download in flight belongs to the old one too.
         self._reset_inspection()
+        self._inspect_timer.stop()
         if value:
-            self.inspect()
+            self._inspect_timer.start()
         self._notify_form_changed()
 
     @Slot()
     def clearSource(self) -> None:
+        # Clearing the field also abandons whatever probe was running for it;
+        # otherwise its reply would populate a form the user just emptied.
+        self.cancelInspection()
         self.url = ""
 
     @Slot(result=str)
@@ -612,6 +694,9 @@ class DownloaderBridge(QObject):
     # --------------------------------------------------------- inspection
     @Slot()
     def inspect(self) -> None:
+        # An explicit request wins over a pending typed one; letting both run
+        # would probe the same address twice.
+        self._inspect_timer.stop()
         url = self._url.strip()
         if not url:
             self._info_error = "Paste a video URL first."
@@ -656,6 +741,32 @@ class DownloaderBridge(QObject):
             return
         self._start_video_inspection(url)
 
+    @Slot()
+    def cancelInspection(self) -> None:
+        """Stop the probe in flight. The URL stays so it can be inspected again.
+
+        The generation tokens are bumped as well as the workers being asked to
+        stop: a probe can finish between the click and its worker noticing, and
+        neither a late success nor a late error may populate a form the user
+        already abandoned.
+        """
+        if not self._info_loading:
+            return
+        self._inspect_timer.stop()
+        self._info_gen += 1
+        self._playlist_gen += 1
+        for worker in (self._info_worker, self._playlist_worker):
+            if worker is not None:
+                worker.cancel()
+        self._info_worker = None
+        self._playlist_worker = None
+        self._info_loading = False
+        self._info_error = ""
+        self._pending_redownload = None
+        self.inspectChanged.emit()
+        self._set_status("Inspection canceled.")
+        self._set_status_state(STATUS_CANCELLED)
+
     def _start_video_inspection(self, url: str) -> None:
         self._set_status("Inspecting formats and subtitle tracks…")
         self._set_status_state(STATUS_RUNNING)
@@ -694,7 +805,7 @@ class DownloaderBridge(QObject):
         self.playlistChanged.emit()
         self._set_status(
             f"Playlist “{info.get('title') or ''}” — {len(entries)} videos. "
-            "Pick a range or tick rows below, or download the first video now.")
+            "Pick a format, a range or single videos, then add them to the queue.")
         self._start_video_inspection(self._url)
 
     def _on_info_done(self, payload: str) -> None:
@@ -947,14 +1058,17 @@ class DownloaderBridge(QObject):
                 expect=expect,
                 out_base=self._out_template(),
                 download_dir=self.downloadDir,
-            ))
+            ), announce_rejection=False)
         added = len(self._queue) - before
         if added == len(picked):
             self._set_status(f"Added {added} playlist videos to the queue.")
         else:
-            self._set_status(
+            message = (
                 f"Added {added} of {len(picked)} playlist videos; the rest "
-                "were duplicates or the queue is full.")
+                "were duplicates or the queue is full."
+            )
+            self._set_status(message)
+            self.queueRejected.emit(message)
 
     @staticmethod
     def _payload_token(payload: str) -> int:
@@ -1359,6 +1473,16 @@ class DownloaderBridge(QObject):
         return self._shown_field("stage", "")
 
     @Property(str, notify=downloadChanged)
+    def downloadJobName(self) -> str:
+        """Which job the progress figures belong to.
+
+        The form can already show the *next* video while an earlier one runs;
+        the card names the owner so progress is never read as the selection's.
+        """
+        job = self._shown()
+        return job.name if job is not None else ""
+
+    @Property(str, notify=downloadChanged)
     def downloadStatus(self) -> str:
         return self._shown_field("status", "")
 
@@ -1441,6 +1565,10 @@ class DownloaderBridge(QObject):
             and str(job.resolution or "best") == str(self._selected_resolution)
             and str(job.subtitle_lang or "") == str(self._selected_subtitle or "")
             and str(job.download_dir or "") == str(self.downloadDir or "")
+            # A job whose subtitle leg failed is not "done" with these picks.
+            # Without this, the primary button says Completed and refuses the
+            # one retry the user actually needs.
+            and (not job.subtitle_leg_wanted or job.subtitle_outcome == "ok")
         )
 
     @Property(list, notify=queueChanged)
@@ -1456,6 +1584,8 @@ class DownloaderBridge(QObject):
                 "url": job.url,
                 "videoId": job.video_id,
                 "thumbnail": job.thumbnail,
+                "duration": job.duration,
+                "kind": job.kind,
                 "state": job.state,
                 "stateLabel": job.state_label,
                 "outcome": job.outcome,
@@ -1464,6 +1594,8 @@ class DownloaderBridge(QObject):
                 "position": index + 1,
                 "total": total,
                 "formatLabel": job.format_label,
+                "videoOutcome": job.video_outcome,
+                "subtitleOutcome": job.subtitle_outcome,
                 "subtitleLabel": job.subtitle_label if job.subtitle_leg_wanted else "",
                 "summary": job.summary,
                 "error": job.error,
@@ -1472,6 +1604,7 @@ class DownloaderBridge(QObject):
                 "savedVideo": job.saved_video,
                 "savedSubtitle": job.saved_subtitle,
                 "downloadDir": job.download_dir,
+                "retryable": job.retryable,
                 "active": job is self._active,
                 "waiting": job.state == QUEUED,
                 "removable": job.is_terminal,
@@ -1604,21 +1737,27 @@ class DownloaderBridge(QObject):
                 return other
         return None
 
-    def _enqueue(self, job: QueueJob) -> None:
+    def _enqueue(self, job: QueueJob, *, announce_rejection: bool = True) -> bool:
         clash = self._duplicate_of(job)
         if clash is not None:
             detail = clash.format_label or "the same stream"
             state = "downloading" if clash.state == RUNNING else "still waiting"
-            self._set_status(
+            message = (
                 f"{clash.name} · {detail} is already {state}. "
                 "Drop it from the queue to fetch it again."
             )
-            return
+            self._set_status(message)
+            if announce_rejection:
+                self.queueRejected.emit(message)
+            return False
         if len(self._queue) >= store.MAX_QUEUE:
-            self._set_status(
+            message = (
                 f"The queue holds {store.MAX_QUEUE} jobs. Clear some before adding more."
             )
-            return
+            self._set_status(message)
+            if announce_rejection:
+                self.queueRejected.emit(message)
+            return False
         self._queue.append(job)
         if job.kind == "video" and not self._preferred_codec:
             # The first download establishes the format preference; from then
@@ -1631,6 +1770,7 @@ class DownloaderBridge(QObject):
         self._persist_queue()
         self.queueChanged.emit()
         self._pump()
+        return True
 
     def _pump(self) -> None:
         """Start the next waiting job, if the lane is free.
@@ -1880,8 +2020,11 @@ class DownloaderBridge(QObject):
             message = "Download cancelled."
         else:
             message = "Download failed."
-        if job.error and not parts:
-            message += " " + job.error.splitlines()[0][:200]
+        if job.error:
+            # A saved video with a failed subtitle leg is still a partial result:
+            # the status line must say what went wrong, not just "Saved video."
+            reason = " ".join(job.error.splitlines()[0].split())[:200]
+            message += (" — " if parts else " ") + reason
         waiting = self.pendingCount
         if waiting:
             message += f" {waiting} still queued."
@@ -1930,21 +2073,82 @@ class DownloaderBridge(QObject):
         elif job.state == RUNNING:
             self.cancelDownload()
 
+    @Slot(int)
+    def retryJob(self, index: int) -> None:
+        """Re-queue a failed job with the picks it was committed with.
+
+        A job whose video saved but whose subtitle failed retries the subtitle
+        leg only — re-downloading a good video to recover a missing .srt would
+        waste time and bandwidth. Everything else (a failed or cancelled job)
+        is retried as the same kind of job it was.
+        """
+        job = self._job_at(index)
+        if job is None or not job.retryable:
+            return
+        key = job.duplicate_key()
+        if any(
+            other is not job
+            and other.state not in TERMINAL
+            and other.duplicate_key() == key
+            for other in self._queue
+        ):
+            self._set_status("That same download is already waiting or running.")
+            return
+
+        retry = QueueJob.from_dict(job.to_dict())
+        retry.id = self._next_job_id()
+        subtitle_missing = (
+            job.subtitle_leg_wanted
+            and job.subtitle_outcome in (FAILED, CANCELLED)
+            and (job.kind == "subtitle" or job.video_outcome == "ok")
+        )
+        if subtitle_missing:
+            retry.kind = "subtitle"
+            retry.format_selector = ""
+            retry.format_label = ""
+            retry.expect = {}
+        elif (
+            job.subtitle_leg_wanted
+            and job.video_outcome in (FAILED, CANCELLED)
+            and job.subtitle_outcome == "ok"
+        ):
+            # The mirror case: the subtitle landed but the video did not.
+            retry.subtitle_leg_wanted = False
+            retry.subtitle_lang = ""
+            retry.subtitle_kind = ""
+            retry.subtitle_label = ""
+        if self._last is job:
+            self._last = None
+        self._queue[index] = retry
+        self._persist_queue()
+        self.queueChanged.emit()
+        self.downloadChanged.emit()
+        self._set_status(
+            f"Retrying {retry.name} — "
+            + ("subtitle only." if subtitle_missing else "same picks.")
+        )
+        self._pump()
+
     def _job_at(self, index: int) -> QueueJob | None:
         if 0 <= index < len(self._queue):
             return self._queue[index]
         return None
 
-    def _persist_queue(self) -> None:
-        """Store the work still to do.
+    def _queue_rows(self) -> list[dict]:
+        """The jobs worth writing back: waiting or running, never finished.
 
-        A running job is written back as waiting: the bytes it fetched are
-        resumable, and a queue that survived a crash must not look finished.
+        A running job is stored as waiting - the bytes it fetched are resumable,
+        and a queue that survived a crash must not look finished.
         """
-        store.save_queue(
-            self._settings,
-            [job.to_dict() for job in self._queue if job.state in (QUEUED, RUNNING)],
-        )
+        return [job.to_dict() for job in self._queue if job.state in (QUEUED, RUNNING)]
+
+    def _persist_queue(self) -> None:
+        """Ask for the queue to be stored, on the next save beat.
+
+        Enqueuing a playlist selection adds one job per video, and each of them
+        used to flush the whole store; the batch is one write now.
+        """
+        self._mark_store_dirty()
 
     def _load_queue(self) -> None:
         """Restore waiting jobs, paused. Nothing starts by itself."""
@@ -1994,45 +2198,70 @@ class DownloaderBridge(QObject):
         self._history = [e for e in self._history if e.get("path") != path]
         self._history.insert(0, entry)
         self._history = self._history[:200]
-        store.save_history(self._settings, self._history)
-        self.historyChanged.emit()
+        self._mark_store_dirty()
+        self._notify_history()
 
     @Property(list, notify=historyChanged)
     def history(self) -> list:
-        rows = []
-        for index, entry in enumerate(self._history):
-            rows.append({
-                "index": index,
-                "name": os.path.basename(str(entry.get("path") or "")),
-                "path": entry.get("path") or "",
-                "folder": os.path.dirname(str(entry.get("path") or "")),
-                "kind": entry.get("kind") or "",
-                "kindLabel": "Video" if entry.get("kind") == "video" else "Subtitle",
-                "detail": entry.get("detail") or "",
-                "sizeText": format_bytes(entry.get("size") or 0),
-                "when": entry.get("when") or "",
-                "exists": os.path.isfile(str(entry.get("path") or "")),
-                "thumbnail": cached_thumbnail(str(entry.get("videoId") or "")),
-                "duration": int(entry.get("duration") or 0),
-                "selected": index == self._selected_history,
-            })
-        return rows
+        """The library rows, built once per change rather than per read.
+
+        A row costs two ``stat`` calls (the file, its thumbnail) and a handful
+        of string work, so a list of them is the one place in the app where a
+        property is worth caching: the drawer, the palette and every delegate
+        all read it, and a click on a row used to re-ask the disk about two
+        hundred files just to move a highlight. The cache ends when the history
+        changes, or when the app learns a path is no longer where it said it was.
+        """
+        if self._history_rows is None:
+            self._history_rows = [
+                self._history_row(index, entry)
+                for index, entry in enumerate(self._history)
+            ]
+        return self._history_rows
+
+    def _history_row(self, index: int, entry: dict) -> dict:
+        path = str(entry.get("path") or "")
+        return {
+            "index": index,
+            "name": os.path.basename(path),
+            "path": path,
+            "folder": os.path.dirname(path),
+            "kind": entry.get("kind") or "",
+            "kindLabel": "Video" if entry.get("kind") == "video" else "Subtitle",
+            "detail": entry.get("detail") or "",
+            "sizeText": format_bytes(entry.get("size") or 0),
+            "when": entry.get("when") or "",
+            "exists": os.path.isfile(path),
+            "thumbnail": cached_thumbnail(str(entry.get("videoId") or "")),
+            "duration": int(entry.get("duration") or 0),
+        }
+
+    def _invalidate_history_rows(self) -> None:
+        self._history_rows = None
+
+    def _notify_history(self) -> None:
+        """Announce the list. An emission means the rows are stale, and the
+        cache is dropped by the connection made in ``__init__``."""
+        self.historyChanged.emit()
+        self.historySelectionChanged.emit()
 
     @Property(int, notify=historyChanged)
     def historyCount(self) -> int:
         return len(self._history)
 
-    @Property(int, notify=historyChanged)
+    @Property(int, notify=historySelectionChanged)
     def selectedHistoryIndex(self) -> int:
         return self._selected_history
 
     @Slot(int)
     def selectHistory(self, index: int) -> None:
-        if 0 <= index < len(self._history):
-            self._selected_history = index
-        else:
-            self._selected_history = -1
-        self.historyChanged.emit()
+        target = index if 0 <= index < len(self._history) else -1
+        if target == self._selected_history:
+            return
+        self._selected_history = target
+        # Only the highlight moved: the rows beside it still describe the same
+        # files, so the list is not rebuilt and the disk is not re-asked.
+        self.historySelectionChanged.emit()
 
     @Slot(int)
     def removeHistory(self, index: int) -> None:
@@ -2046,8 +2275,8 @@ class DownloaderBridge(QObject):
             # Every row below the removed one moves up; the drawer must follow
             # the same file rather than the row it used to sit in.
             self._selected_history -= 1
-        store.save_history(self._settings, self._history)
-        self.historyChanged.emit()
+        self._mark_store_dirty()
+        self._notify_history()
         self._set_status("Removed from history. The file stays on disk.")
 
     @Slot(int)
@@ -2058,6 +2287,9 @@ class DownloaderBridge(QObject):
             return
         path = str(entry.get("path") or "")
         if not os.path.isfile(path):
+            # The click is the app's proof that the row lied: re-ask the disk so
+            # the row picks up the "missing from disk" badge.
+            self._notify_history()
             self._set_status(f"File is missing from disk: {os.path.basename(path)}")
             return
         try:
@@ -2117,6 +2349,9 @@ class DownloaderBridge(QObject):
             self.inspect()
         else:
             self.url = url
+            # A click on a history row is a complete address, not typing, so it
+            # must not wait out the URL debounce.
+            self.inspect()
 
     def _run_pending_redownload(self) -> None:
         pending, self._pending_redownload = self._pending_redownload, None
@@ -2149,8 +2384,8 @@ class DownloaderBridge(QObject):
     def clearHistory(self) -> None:
         self._history = []
         self._selected_history = -1
-        store.save_history(self._settings, self._history)
-        self.historyChanged.emit()
+        self._mark_store_dirty()
+        self._notify_history()
         self._set_status("Download history cleared.")
 
     # ------------------------------------------------------------ settings
@@ -2233,18 +2468,117 @@ class DownloaderBridge(QObject):
     def setReducedMotion(self, value: bool) -> None:
         self.reducedMotion = value
 
+    # ------------------------------------------------------- yt-dlp self-update
+    @Property(str, notify=ytdlpUpdateChanged)
+    def ytdlpUpdateState(self) -> str:
+        return self._update_state
+
+    @Property(str, notify=ytdlpUpdateChanged)
+    def ytdlpUpdateVersion(self) -> str:
+        return self._update_version
+
+    @Property(str, notify=ytdlpUpdateChanged)
+    def ytdlpUpdateLatest(self) -> str:
+        return self._update_latest
+
+    @Property(str, notify=ytdlpUpdateChanged)
+    def ytdlpUpdateDetail(self) -> str:
+        return self._update_detail
+
+    @Property(bool, notify=ytdlpUpdateChanged)
+    def ytdlpUpdateBusy(self) -> bool:
+        return self._update_busy
+
+    @Slot()
+    def checkYtdlpUpdate(self) -> None:
+        """The automatic, once-a-launch check. No user action is required."""
+        self._start_update_check()
+
+    @Slot()
+    def checkYtdlpUpdateNow(self) -> None:
+        """A deliberate re-check ignores the daily rate limit."""
+        self._start_update_check(force=True)
+
+    def _start_update_check(self, force: bool = False) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self._update_state = "checking"
+        self.ytdlpUpdateChanged.emit()
+        # The updater opens its own QSettings: QSettings is reentrant, so a
+        # separate instance per thread is correct, while sharing this one with
+        # the GUI's save timer would not be.
+        worker = UpdateWorker(
+            busy=lambda: self._download_running,
+            force=force,
+        )
+        worker.signals.done.connect(self._on_update_done)
+        self._update_pool.start(worker)
+
+    def _on_update_done(self, payload: str) -> None:
+        try:
+            status = json.loads(payload)
+        except (TypeError, ValueError):
+            status = {"state": "failed", "detail": str(payload)}
+        self._update_state = str(status.get("state") or "idle")
+        self._update_version = str(status.get("version") or "")
+        self._update_latest = str(status.get("latest") or "")
+        self._update_detail = str(status.get("detail") or "")
+        self._update_busy = False
+        if self._update_state in ("installed", "updated"):
+            # A new binary can change the availability probe's answer.
+            self._ready_tools = None
+            self.logger.info(
+                "yt-dlp %s to %s", self._update_state, self._update_version
+            )
+        self.ytdlpUpdateChanged.emit()
+        self.readinessChanged.emit()
+
+    def _ytdlp_detail(self, ok: bool) -> str:
+        """The Readiness row's finding, including the update outcome."""
+        if not ok:
+            return "not found"
+        detail = f"v{self._update_version}" if self._update_version else "available"
+        if self._update_state in ("installed", "updated"):
+            detail += " · just updated"
+        elif self._update_state == "up_to_date":
+            detail += " · up to date"
+        elif self._update_state in ("failed", "busy"):
+            detail += " · update check " + self._update_state
+        elif self._update_state == "checking":
+            detail += " · checking for updates"
+        return detail
+
     # ----------------------------------------------------------- readiness
+    def _tool_facts(self) -> tuple[bool, bool]:
+        """``(yt-dlp, ffmpeg)`` availability, probed once for the run."""
+        if self._ready_tools is None:
+            self._ready_tools = (
+                yt_dlp_available(),
+                media_source._ffmpeg_exe() is not None,
+            )
+        return self._ready_tools
+
+    def _output_fact(self) -> bool:
+        """Whether the current download folder answers, re-probed when it moves."""
+        folder = self.downloadDir
+        if self._ready_output is None or self._ready_output[0] != folder:
+            self._ready_output = (
+                folder,
+                _is_writable_dir(folder) or os.path.isdir(folder),
+            )
+        return self._ready_output[1]
+
     @Property(list, notify=readinessChanged)
     def readinessRows(self) -> list:
-        ytdlp_ok = yt_dlp_available()
-        ffmpeg_ok = media_source._ffmpeg_exe() is not None
-        output_ok = _is_writable_dir(self.downloadDir) or os.path.isdir(self.downloadDir)
+        ytdlp_ok, ffmpeg_ok = self._tool_facts()
+        output_ok = self._output_fact()
         return [
             {
                 "id": "ytdlp",
                 "label": "yt-dlp",
                 "state": READINESS_OK if ytdlp_ok else READINESS_TODO,
-                "detail": "available" if ytdlp_ok else "not found",
+                "detail": self._ytdlp_detail(ytdlp_ok),
                 "hint": "" if ytdlp_ok else "Install it with: pip install yt-dlp",
                 "actionable": not ytdlp_ok,
             },
@@ -2529,7 +2863,8 @@ class DownloaderBridge(QObject):
             {"id": "app_folder", "label": "App folder", "value": base_dir()},
             {"id": "settings_store", "label": "Settings store", "value": self._settings.fileName()},
             {"id": "log_file", "label": "Log file", "value": os.path.join(base_dir(), "saaaveit.log")},
-            {"id": "ytdlp", "label": "yt-dlp", "value": "available" if yt_dlp_available() else "not found"},
+            {"id": "ytdlp", "label": "yt-dlp",
+             "value": "available" if self._tool_facts()[0] else "not found"},
             {"id": "python", "label": "Python", "value": sys.version.split()[0]},
         ]
 

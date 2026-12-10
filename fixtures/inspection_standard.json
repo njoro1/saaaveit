@@ -1,0 +1,120 @@
+{
+  "title": "How Compilers Turn Code into Machines",
+  "videoId": "c0mP1l3r",
+  "thumbnail": "https://example.com/t.jpg",
+  "duration": 213,
+  "uploader": "Some Channel",
+  "language": "ja",
+  "codecs": ["av1", "vp9", "h264"],
+  "resolutions": [2160, 1080, 720, 360],
+  "formats": [
+    {
+      "key": "best",
+      "codec": "",
+      "height": null,
+      "ext": "",
+      "fps": 0,
+      "sizeBytes": 0,
+      "mergeRequired": false,
+      "label": "Best available (any codec)"
+    },
+    {
+      "key": "v:616+a:140",
+      "codec": "vp9",
+      "height": 2160,
+      "ext": "webm",
+      "fps": 30,
+      "sizeBytes": 904000000,
+      "mergeRequired": true,
+      "label": "2160p · VP9 · webm · 30fps · video + audio merge"
+    },
+    {
+      "key": "v:401+a:140",
+      "codec": "av1",
+      "height": 1080,
+      "ext": "mp4",
+      "fps": 30,
+      "sizeBytes": 45000000,
+      "mergeRequired": true,
+      "label": "1080p · AV1 · mp4 · 30fps · video + audio merge"
+    },
+    {
+      "key": "v:270+a:140",
+      "codec": "h264",
+      "height": 1080,
+      "ext": "mp4",
+      "fps": 30,
+      "sizeBytes": 304000000,
+      "mergeRequired": true,
+      "label": "1080p · H.264 · mp4 · 30fps · video + audio merge"
+    },
+    {
+      "key": "v:398+a:140",
+      "codec": "vp9",
+      "height": 720,
+      "ext": "webm",
+      "fps": 30,
+      "sizeBytes": 124000000,
+      "mergeRequired": true,
+      "label": "720p · VP9 · webm · 30fps · video + audio merge"
+    },
+    {
+      "key": "v:136+a:140",
+      "codec": "h264",
+      "height": 720,
+      "ext": "mp4",
+      "fps": 30,
+      "sizeBytes": 154000000,
+      "mergeRequired": true,
+      "label": "720p · H.264 · mp4 · 30fps · video + audio merge"
+    },
+    {
+      "key": "v:18",
+      "codec": "h264",
+      "height": 360,
+      "ext": "mp4",
+      "fps": 30,
+      "sizeBytes": 40000000,
+      "mergeRequired": false,
+      "label": "360p · H.264 · mp4 · 30fps"
+    }
+  ],
+  "subtitleTracks": [
+    {
+      "code": "en",
+      "name": "English",
+      "kind": "manual",
+      "label": "English · manual",
+      "isOriginal": false
+    },
+    {
+      "code": "ja",
+      "name": "Japanese",
+      "kind": "manual",
+      "label": "Japanese · manual",
+      "isOriginal": true
+    },
+    {
+      "code": "de",
+      "name": "German (auto-generated)",
+      "kind": "auto",
+      "label": "German (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "en",
+      "name": "English (auto-generated)",
+      "kind": "auto",
+      "label": "English (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "ja",
+      "name": "Japanese (auto-generated)",
+      "kind": "auto",
+      "label": "Japanese (auto-generated) · auto",
+      "isOriginal": true
+    }
+  ],
+  "defaultSubtitleTrack": "ja"
+}

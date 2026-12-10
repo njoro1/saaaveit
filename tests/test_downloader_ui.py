@@ -10,11 +10,12 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QEvent, QMetaObject, QObject, QPointF, Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QEvent, QMetaObject, QObject, QPoint, QPointF, Qt
+from PySide6.QtGui import QGuiApplication, QWheelEvent
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 
@@ -106,6 +107,23 @@ def _visual_tree(item: QQuickItem) -> list:
 
     walk(item)
     return out
+
+
+def _until(predicate, timeout: float = 4.0) -> bool:
+    """Pump the loop until the tree settles into what was asked for.
+
+    A ``ListView`` realizes its delegates on a later polish pass than the
+    signal that changed the model, so one ``processEvents()`` is enough on an
+    idle machine and a flickering count on a busy one.
+    """
+    app = QGuiApplication.instance()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
 
 
 def _show_page(root: QObject, index: int, app) -> None:
@@ -373,10 +391,55 @@ class TestDownloadPage:
             bridge._url = saved
             bridge._notify_form_changed()
 
-    def test_stage_and_progress_are_rendered(self, ui):
-        stage = _find(ui.root, "download.stageLabel")
-        assert stage.property("text") != ""
-        assert ui.bridge.downloadProgress == 0
+    def test_the_inspect_button_becomes_cancel_while_a_probe_runs(self, ui):
+        """A running probe must be stoppable from the control that started it."""
+        app = QGuiApplication.instance()
+        bridge = ui.bridge
+        saved = (bridge._info_loading, bridge._info_error,
+                 bridge._status_message, bridge._status_state)
+        try:
+            bridge._info_loading = True
+            bridge._info_error = ""
+            bridge.inspectChanged.emit()
+            app.processEvents()
+
+            button = _find(ui.root, "download.inspectButton")
+            assert button.property("text") == "Cancel"
+            assert button.property("variant") == "danger"
+            assert button.property("enabled") is True
+
+            _press(button)
+            app.processEvents()
+
+            assert bridge.infoLoading is False
+            assert button.property("text") == "Inspect"
+            assert button.property("variant") == "primary"
+            assert "cancel" in bridge.statusMessage.lower()
+        finally:
+            (bridge._info_loading, bridge._info_error,
+             bridge._status_message, bridge._status_state) = saved
+            bridge.inspectChanged.emit()
+            bridge.statusMessageChanged.emit()
+            bridge.statusStateChanged.emit()
+            app.processEvents()
+
+    def test_a_skeleton_only_shimmers_while_it_is_shown(self, ui):
+        """The hidden placeholder must not animate against a page it is not on."""
+        app = QGuiApplication.instance()
+        _show_page(ui.root, 0, app)
+        sweep = _find(ui.root, "skeleton.sweep")
+        assert sweep.property("visible") is False
+        bridge = ui.bridge
+        saved = bridge._info_loading
+        try:
+            bridge._info_loading = True
+            bridge.inspectChanged.emit()
+            app.processEvents()
+            assert sweep.property("visible") is True
+        finally:
+            bridge._info_loading = saved
+            bridge.inspectChanged.emit()
+            app.processEvents()
 
     def test_format_matrix_shows_the_offered_pairs(self, ui):
         matrix = _find(ui.root, "download.formatMatrix")
@@ -388,6 +451,85 @@ class TestDownloadPage:
         button = _find(ui.root, "download.downloadButton")
         assert ui.bridge.canDownload is True
         assert button.property("enabled") is True
+
+    def test_the_download_action_is_on_the_video_card(self, ui):
+        """The primary action belongs to the video it will fetch."""
+        button = _find_item(ui.root, "download.downloadButton")
+        node = button
+        while node is not None and node.objectName() != "download.heroCard":
+            node = node.parentItem()
+        assert node is not None, "the Download button is not inside the video card"
+        assert button.property("variant") == "primary"
+
+    def test_adding_to_the_queue_confirms_where_it_happened(self, ui):
+        """A commit must be visible on the card, not only in the footer."""
+        app = QGuiApplication.instance()
+        bridge = ui.bridge
+        saved = (bridge._download_running, bridge._active, list(bridge._queue))
+        bridge._queue = []
+        bridge._active = None
+        bridge._download_running = False
+        bridge.queueChanged.emit()
+        app.processEvents()
+        _show_page(ui.root, 0, app)
+        try:
+            job = QueueJob(id=404, url=bridge._url, title="Queued video")
+            bridge._queue = [job]
+            bridge.queueChanged.emit()
+            app.processEvents()
+
+            toast = _find_item(ui.root, "download.queueToast")
+            assert toast.property("visible") is True
+            assert (_find(ui.root, "download.queueToastText").property("text")
+                    == "Added to queue")
+        finally:
+            (bridge._download_running, bridge._active, bridge._queue) = saved
+            bridge.queueChanged.emit()
+            app.processEvents()
+
+    def test_a_refused_add_says_why_on_the_card(self, ui):
+        """A duplicate changes nothing in the list, so the warning is the event."""
+        app = QGuiApplication.instance()
+        bridge = ui.bridge
+        with _batch(bridge):
+            _show_page(ui.root, 0, app)
+            clash = QueueJob(id=500, url=bridge._url, title="Second video",
+                             format_label="720p · webm", subtitle_lang="ja")
+            assert bridge._enqueue(clash) is False
+            app.processEvents()
+
+            toast = _find_item(ui.root, "download.queueToast")
+            assert toast.property("visible") is True
+            assert "already downloading" in (
+                _find(ui.root, "download.queueToastText").property("text"))
+            assert _find_item(ui.root, "download.heroCard").property(
+                "queueFeedbackTone") == "warn"
+
+    def test_the_two_warning_lines_never_stack(self, ui, monkeypatch):
+        """The readiness hint and the action sentence are the same warning."""
+        app = QGuiApplication.instance()
+        bridge = ui.bridge
+        saved = (bridge.selectedCodec, bridge.selectedResolution)
+        original_tools = bridge._tool_facts
+        try:
+            monkeypatch.setattr(bridge, "_tool_facts", lambda: (False, False))
+            bridge.selectedCodec = "h264"
+            bridge.selectedResolution = "2160"  # not offered
+            bridge.readinessChanged.emit()
+            app.processEvents()
+
+            blocked = _find(ui.root, "download.blockedReason")
+            why = _find(ui.root, "download.whyNot")
+            assert blocked.property("text") != ""
+            assert blocked.property("visible") is True
+            assert why.property("visible") is False, (
+                "both warning lines are visible at once")
+        finally:
+            monkeypatch.setattr(bridge, "_tool_facts", original_tools)
+            bridge.selectedCodec = saved[0]
+            bridge.selectedResolution = saved[1]
+            bridge.readinessChanged.emit()
+            app.processEvents()
 
     def test_paste_reads_as_a_button_beside_clear(self, ui):
         """An affordance, not a word: the same treatment as its neighbour."""
@@ -401,7 +543,10 @@ class TestDownloadPage:
         button = _find(ui.root, "download.pasteButton")
         assert button is not None
         bridge = ui.bridge
-        # The setter inspects; the harness feeds payloads, not the network.
+        # A paste is a whole address, so the button asks for the inspection
+        # itself rather than waiting behind the typing debounce. The harness
+        # feeds payloads, not the network, so that call is stubbed - and so is
+        # the beat the setter armed on the way in, which the stub cannot reach.
         monkeypatch.setattr(bridge, "inspect", lambda: None)
         saved_url = bridge._url
         clip = QGuiApplication.clipboard()
@@ -412,6 +557,7 @@ class TestDownloadPage:
             _press(button)
             assert bridge.url == "https://example.com/pasted?v=abcd"
         finally:
+            bridge._inspect_timer.stop()
             clip.setText(saved_clip or "")
             bridge._url = saved_url
             # The paste went through the real setter, so the inspection state
@@ -630,7 +776,7 @@ class TestQueueList:
     """The card that lets a batch be watched and pruned one job at a time."""
 
     def test_no_card_without_a_queue(self, ui):
-        """An empty queue must not hold a slot in the flow."""
+        """An empty queue keeps its pane, but not a card full of empty rows."""
         app = QGuiApplication.instance()
         bridge = ui.bridge
         saved = list(bridge._queue)
@@ -639,10 +785,35 @@ class TestQueueList:
             bridge.queueChanged.emit()
             _show_page(ui.root, 0, app)
             assert _find(ui.root, "queue.card").property("visible") is False
+            assert _find(ui.root, "queue.emptyCard").property("visible") is True
         finally:
             bridge._queue = saved
             bridge.queueChanged.emit()
             app.processEvents()
+
+    def test_the_queue_pane_sits_beside_the_flow(self, ui):
+        """The batch is visible without scrolling to the foot of the form."""
+        app = QGuiApplication.instance()
+        with _batch(ui.bridge):
+            _show_page(ui.root, 0, app)
+            card = _find_item(ui.root, "queue.card")
+            scroller = _find_item(ui.root, "download.flowScroller")
+            assert card.x() >= scroller.x() + scroller.width(), (
+                f"queue at {card.x()}, flow ends at {scroller.x() + scroller.width()}")
+
+    def test_the_status_bar_carries_the_queue_and_opens_it(self, ui):
+        """Work is visible from any page, and the footer is the way back."""
+        app = QGuiApplication.instance()
+        with _batch(ui.bridge):
+            _show_page(ui.root, 0, app)
+            indicator = _find(ui.root, "chrome.queueIndicator")
+            assert indicator.property("visible") is True
+            assert indicator.property("text") == "Queue · downloading · 1 waiting"
+
+            _show_page(ui.root, 1, app)
+            _press(indicator)
+            app.processEvents()
+            assert ui.root.property("currentPage") == 0
 
     def test_one_row_per_job_in_queue_order(self, ui):
         app = QGuiApplication.instance()
@@ -700,6 +871,81 @@ class TestQueueList:
             app.processEvents()
             assert rows[1]["queue.rowProgressFill"].property("width") == pytest.approx(
                 track.property("width") * 0.4, abs=1.0)
+            # A waiting row never reads the scalar at all: the binding is
+            # installed only while its track is the running one, so a progress
+            # beat costs one delegate, not the whole list.
+            assert rows[0]["queue.rowProgressFill"].property("width") == 0
+
+    def test_the_running_row_names_its_percentage_and_shows_a_picture(
+            self, ui, tmp_path):
+        """A bar tells you it is moving; the percent tells you how far."""
+        import base64
+
+        app = QGuiApplication.instance()
+        png = tmp_path / "second-video.png"
+        png.write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
+            "nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="))
+        with _batch(ui.bridge) as jobs:
+            jobs[1].progress = 42
+            jobs[0].thumbnail = ""
+            jobs[0].duration = 90
+            jobs[1].thumbnail = png.as_uri()
+            ui.bridge.downloadChanged.emit()
+            ui.bridge.queueChanged.emit()
+            _show_page(ui.root, 0, app)
+
+            rows = _queue_rows(ui.root, app)
+            assert rows[1]["queue.rowPercent"].property("text") == "42%"
+            assert rows[0]["queue.rowPercent"].property("visible") is False
+            assert rows[1]["queue.rowThumb"].property("source").toString() == (
+                png.as_uri())
+            assert rows[1]["queue.rowThumb"].property("isVideo") is True
+
+    def test_the_list_reveals_the_running_row_as_the_batch_advances(self, ui):
+        """Job ten of twelve must not run off the bottom of a clipped list."""
+        app = QGuiApplication.instance()
+        bridge = ui.bridge
+        saved = (bridge._download_running, bridge._active, list(bridge._queue))
+        jobs = [QueueJob(id=900 + i, url=f"https://example.com/v{i}",
+                         title=f"Job {i + 1}") for i in range(12)]
+        bridge._queue = jobs
+        bridge._active = None
+        bridge._download_running = False
+        try:
+            bridge.queueChanged.emit()
+            bridge.downloadChanged.emit()
+            _show_page(ui.root, 0, app)
+            view = _find_item(ui.root, "queue.list")
+            _call(view, "positionViewAtBeginning")
+            app.processEvents()
+            assert float(view.property("contentY")) == pytest.approx(0.0)
+
+            jobs[9].state = RUNNING
+            bridge._active = jobs[9]
+            bridge._download_running = True
+            bridge.queueChanged.emit()
+            bridge.downloadChanged.emit()
+
+            assert _until(lambda: float(view.property("contentY")) > 0), (
+                "the list never scrolled to the running row")
+            rows = _queue_rows(ui.root, app)
+            active = [row for row in rows
+                      if str(row["queue.rowTitle"].property("text")).startswith("10.")]
+            assert active, "the running delegate was not realised"
+            y = active[0]["queue.rowTitle"].mapToItem(view, 0, 0).y()
+            assert -1 <= y <= float(view.property("height")), (
+                f"the running row sits at {y} in a {view.property('height')} box")
+        finally:
+            (bridge._download_running, bridge._active, bridge._queue) = saved
+            bridge.queueChanged.emit()
+            bridge.downloadChanged.emit()
+            app.processEvents()
+
+    def test_the_clear_button_says_what_it_keeps(self, ui):
+        button = _find(ui.root, "queue.clearButton")
+        assert button.property("text") == "Clear others"
+        assert "running" in button.property("tooltip")
 
     def test_a_failed_row_keeps_its_reason(self, ui):
         """The batch carries on after a failure, so the reason belongs on the row."""
@@ -714,6 +960,37 @@ class TestQueueList:
             assert row["queue.rowDetail"].property("text").startswith("Failed")
             assert row["queue.rowError"].property("visible") is True
             assert row["queue.rowError"].property("text") == "HTTP Error 403: Forbidden"
+
+    def test_a_missing_subtitle_is_not_shown_as_a_green_saved_row(self, ui):
+        app = QGuiApplication.instance()
+        with _batch(ui.bridge) as jobs:
+            jobs[0].subtitle_leg_wanted = True
+            jobs[0].subtitle_lang = "en"
+            jobs[0].subtitle_label = "English · manual"
+            jobs[0].subtitle_outcome = FAILED
+            jobs[0].error = "The en subtitle track could not be downloaded."
+            ui.bridge.queueChanged.emit()
+            _show_page(ui.root, 0, app)
+            row = _queue_rows(ui.root, app)[0]
+            assert row["queue.rowDetail"].property("text") == (
+                "Video saved · subtitle failed")
+            assert row["queue.rowMark"].property("status") == "todo"
+
+    def test_a_failed_row_offers_a_retry_besides_dismiss(self, ui):
+        app = QGuiApplication.instance()
+        with _batch(ui.bridge) as jobs:
+            jobs[1].state = FAILED
+            jobs[1].video_outcome = "failed"
+            jobs[1].error = "HTTP Error 403: Forbidden"
+            ui.bridge.queueChanged.emit()
+            _show_page(ui.root, 0, app)
+            row = _queue_rows(ui.root, app)[1]
+            retry = row["queue.rowRetry"]
+            assert retry.property("visible") is True
+            assert retry.property("text") == "Retry"
+            assert retry.property("width") > 0
+            assert row["queue.rowAction"].property("width") > 0
+            assert row["queue.rowAction"].property("text") == "Remove"
 
     def test_clearing_the_queue_leaves_only_the_running_job(self, ui):
         app = QGuiApplication.instance()
@@ -1942,21 +2219,85 @@ class TestPlaylistCard:
         try:
             card = _find_item(ui.root, "download.playlistCard")
             assert bool(card.property("visible"))
+            step = _find_item(ui.root, "download.playlistStep")
+            assert bool(step.property("visible")), \
+                "the playlist picker must be its own substep"
+            assert bool(_find_item(ui.root, "download.heroCard").property("visible")) is False
+            assert bool(_find_item(ui.root, "download.subtitleStep").property("visible")) is False
             _find(ui.root, "playlist.rangeField")
             _find(ui.root, "playlist.applyRangeButton")
             button = _find(ui.root, "playlist.enqueueButton")
             assert button.property("enabled") is False
             assert "Add 0 to queue" == button.property("text")
 
+            # The list box is a real box: tall enough to work in and sized by
+            # the card's height, not collapsed to a single row by the layout.
+            playlist_list = _find_item(ui.root, "playlist.list")
+            assert float(playlist_list.property("height")) >= 200
+            assert float(playlist_list.property("contentHeight")) > 0
+
+            def row_checks():
+                return [c for c in _visual_tree(_find_item(ui.root, "playlist.list"))
+                        if c.objectName() == "playlist.rowCheck"]
+
             bridge.applyPlaylistRange("1-2")
-            app.processEvents()
-            assert button.property("enabled") is True
+            assert _until(lambda: button.property("enabled") is True)
             assert "Add 2 to queue" == button.property("text")
 
-            checks = [c for c in _visual_tree(_find_item(ui.root, "playlist.list"))
-                      if c.objectName() == "playlist.rowCheck"]
-            assert len(checks) == 3
-            assert [bool(c.property("checked")) for c in checks] == [True, True, False]
+            assert _until(lambda: len(row_checks()) == 3), \
+                "the list never realized three rows"
+            assert [bool(c.property("checked")) for c in row_checks()] == \
+                [True, True, False]
+        finally:
+            bridge.clearPlaylist()
+            bridge._url = saved_url
+            bridge._notify_form_changed()
+            app.processEvents()
+
+    def test_the_wheel_scrolls_the_list_not_the_page(self, ui, monkeypatch):
+        bridge = ui.bridge
+        monkeypatch.setattr(bridge, "_start_video_inspection", lambda u: None)
+        saved_url = bridge._url
+        bridge._url = "https://www.youtube.com/watch?v=a&list=PLx"
+        bridge._playlist_gen += 1
+        bridge._on_playlist_done(
+            f"PLAYLIST:{bridge._playlist_gen}|" + json.dumps({
+                "title": "A long list", "uploader": "Some Channel", "count": 30,
+                "entries": [
+                    {"id": f"v{i}", "title": f"Video {i}",
+                     "url": f"https://www.youtube.com/watch?v=v{i}",
+                     "duration": 61 * i, "index": i}
+                    for i in range(1, 31)],
+            }))
+        app = QGuiApplication.instance()
+        _show_page(ui.root, 0, app)
+        try:
+            playlist_list = _find_item(ui.root, "playlist.list")
+            assert _until(
+                lambda: float(playlist_list.property("contentHeight"))
+                > float(playlist_list.property("height")))
+            scroller = _find_item(ui.root, "download.flowScroller")
+            lane = next(
+                (child for child in scroller.children()
+                 if child.metaObject().className().startswith("QQuickFlickable")),
+                None)
+            assert lane is not None, "the page scroller has no flickable lane"
+            lane.setProperty("contentY", 0)
+            app.processEvents()
+
+            centre = playlist_list.mapToScene(
+                QPointF(playlist_list.width() / 2.0,
+                        playlist_list.height() / 2.0))
+            event = QWheelEvent(
+                centre, centre, QPoint(), QPoint(0, -120),
+                Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase, False)
+            QGuiApplication.sendEvent(ui.root, event)
+
+            assert _until(lambda: float(playlist_list.property("contentY")) > 0), \
+                "the wheel did not move the playlist rows"
+            assert float(lane.property("contentY")) == 0, \
+                "the wheel also moved the page behind the playlist"
         finally:
             bridge.clearPlaylist()
             bridge._url = saved_url

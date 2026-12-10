@@ -10,6 +10,12 @@ cannot be assumed to exist on the end user's machine. For that case
 its output by temporarily swapping in a sink object for ``sys.stdout`` /
 ``sys.stderr``.
 
+That bundled copy is fixed at build time. Once :mod:`src.ytdlp_update` has
+installed a replaceable binary in the per-user app-data folder, a frozen build
+prefers it and runs it as a child process instead — so a newer yt-dlp can be
+installed without rebuilding the whole application. The bundled copy stays as
+the fallback for first launch and for offline machines.
+
 Staying on yt-dlp's CLI code path is deliberate: the output is byte-identical to
 the subprocess version (the same ``[download] 42%``, ``[info]``, ``Destination:``
 and ``Merging formats into`` lines), so all existing parsing keeps working — and
@@ -62,6 +68,12 @@ class YtdlpTimeout(YtdlpError):
     """yt-dlp did not finish within the allotted time."""
 
     kind = "timeout"
+
+
+class YtdlpCancelled(YtdlpError):
+    """The caller asked an inspection to stop before it produced a result."""
+
+    kind = "cancelled"
 
 
 class YtdlpFailed(YtdlpError):
@@ -139,16 +151,39 @@ def _explicit_exe() -> str | None:
     return None
 
 
+def _managed_exe() -> str | None:
+    """The replaceable binary installed by :mod:`src.ytdlp_update`, if any.
+
+    Imported lazily so this module keeps its "no intra-package imports" rule
+    and can be used by the updater without a cycle.
+    """
+    try:
+        from .ytdlp_update import managed_exe
+    except Exception:  # noqa: BLE001 - a missing helper must not break downloads
+        return None
+    return managed_exe()
+
+
 def yt_dlp_cmd() -> list[str]:
     """Resolve the yt-dlp command prefix used to *spawn* yt-dlp.
 
     Order: the ``YT_DLP_BIN`` environment variable (absolute path or command
-    name), ``yt-dlp`` on PATH, then ``python -m yt_dlp``.
+    name), the updater-managed binary in app data when frozen, ``yt-dlp`` on
+    PATH for source runs, then ``python -m yt_dlp``.
 
     When :func:`use_inprocess` is true this prefix is never executed — the
-    in-process runner strips it and calls :func:`yt_dlp.main` directly.
+    in-process runner strips it and calls :func:`yt_dlp.main` directly. In a
+    frozen build without a managed binary the last form is only that placeholder.
     """
-    exe = _explicit_exe() or shutil.which("yt-dlp")
+    exe = _explicit_exe()
+    if exe:
+        return [exe]
+    if is_frozen():
+        managed = _managed_exe()
+        if managed:
+            return [managed]
+        return [sys.executable, "-m", "yt_dlp"]
+    exe = shutil.which("yt-dlp")
     if exe:
         return [exe]
     return [sys.executable, "-m", "yt_dlp"]
@@ -159,9 +194,12 @@ def use_inprocess() -> bool:
     if os.environ.get("YT_DLP_INPROC", "").strip().lower() in _TRUTHY:
         return True
     # A frozen app has no interpreter to spawn and cannot rely on an external
-    # yt-dlp.exe being installed, so the bundled copy is the only option —
-    # unless the operator pinned one explicitly with YT_DLP_BIN.
-    return is_frozen() and _explicit_exe() is None
+    # yt-dlp.exe being installed, so its bundled copy is the fallback — unless
+    # the operator pinned a binary, or the updater installed one, in which case
+    # that child process is used instead.
+    if is_frozen():
+        return _explicit_exe() is None and _managed_exe() is None
+    return False
 
 
 def yt_dlp_available() -> bool:
@@ -174,7 +212,15 @@ def yt_dlp_available() -> bool:
         except Exception:  # noqa: BLE001
             return False
         return True
-    return _explicit_exe() is not None or shutil.which("yt-dlp") is not None
+    cmd = yt_dlp_cmd()
+    if len(cmd) > 1 and cmd[1] == "-m":
+        try:
+            from importlib.util import find_spec
+
+            return find_spec("yt_dlp") is not None
+        except Exception:  # noqa: BLE001
+            return False
+    return bool(cmd and (os.path.exists(cmd[0]) or shutil.which(cmd[0])))
 
 
 def _strip_launcher(cmd: list[str]) -> list[str]:
@@ -321,11 +367,16 @@ def run_ytdlp_capture(
     cmd: list[str],
     timeout: float | None = None,
     env: dict | None = None,
+    cancel_check=None,
 ) -> str:
     """Run yt-dlp to completion and return its output as text.
 
     Used for ``--dump-json`` / ``--print`` style one-shot queries. Raises
-    :class:`YtdlpUnavailable`, :class:`YtdlpTimeout` or :class:`YtdlpFailed`.
+    :class:`YtdlpUnavailable`, :class:`YtdlpTimeout`, :class:`YtdlpCancelled`
+    or :class:`YtdlpFailed`.
+
+    ``cancel_check`` is polled while the child runs, so cancelling an
+    inspection terminates the probe instead of merely ignoring its answer.
     """
     if use_inprocess():
         # ``--dump-json`` is machine-readable output and yt-dlp puts its chatter
@@ -335,12 +386,16 @@ def run_ytdlp_capture(
         collected: list[str] = []
         errors: list[str] = []
         deadline = _deadline_check(timeout)
-        sink = _LineSink(collector=collected, cancel_check=deadline)
-        err_sink = _LineSink(collector=errors, cancel_check=deadline)
+        checks = [check for check in (deadline, cancel_check) if check is not None]
+        check = (lambda: any(item() for item in checks)) if checks else None
+        sink = _LineSink(collector=collected, cancel_check=check)
+        err_sink = _LineSink(collector=errors, cancel_check=check)
         rc = _run_inprocess(cmd, sink, err_sink=err_sink)
         out = "\n".join(collected)
         if rc != 0:
             report = "\n".join(errors).strip()
+            if cancel_check is not None and cancel_check():
+                raise YtdlpCancelled(report or "yt-dlp inspection canceled")
             # The in-process deadline is advisory, so a timeout surfaces here.
             if deadline is not None and deadline():
                 raise YtdlpTimeout(report)
@@ -348,28 +403,50 @@ def run_ytdlp_capture(
         return out
 
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             list(cmd),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
-            check=True,
             creationflags=_SUBPROCESS_CREATION_FLAGS,
             env=env,
         )
     except FileNotFoundError as exc:
         raise YtdlpUnavailable(str(exc)) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise YtdlpTimeout("yt-dlp timed out") from exc
-    except subprocess.CalledProcessError as exc:
+
+    deadline = time.monotonic() + float(timeout) if timeout else None
+    try:
+        while True:
+            if cancel_check is not None and cancel_check():
+                _terminate(proc)
+                raise YtdlpCancelled("yt-dlp inspection canceled")
+            slice_timeout = 0.1
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate(proc)
+                    raise YtdlpTimeout("yt-dlp timed out")
+                slice_timeout = min(slice_timeout, remaining)
+            try:
+                stdout, stderr = proc.communicate(timeout=slice_timeout)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        # ``_terminate`` already reaped the child on the cancellation paths.
+        if proc.poll() is None:
+            _terminate(proc)
+
+    if proc.returncode != 0:
+        if cancel_check is not None and cancel_check():
+            raise YtdlpCancelled(stderr or "yt-dlp inspection canceled")
         out = "".join(
-            part for part in (getattr(exc, "stderr", ""), getattr(exc, "stdout", ""))
-            if part
+            part for part in (stderr, stdout) if part
         ).strip()
-        raise YtdlpFailed(exc.returncode, out) from exc
-    return result.stdout
+        raise YtdlpFailed(proc.returncode, out)
+    return stdout or ""
 
 
 class _CollectingLogger:
@@ -378,21 +455,32 @@ class _CollectingLogger:
     The library API takes a logger rather than writing to ``sys.stdout``, which is
     what makes a probe concurrent-safe: no process-wide stream is redirected, so
     nothing has to be serialised against a running download.
+
+    It is also the cancellation point for the library route: yt-dlp announces
+    its fetch through those methods, so raising here unwinds ``extract_info``
+    without waiting for the probe to finish.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_check=None) -> None:
         self.messages: list[str] = []
+        self._cancel_check = cancel_check
+
+    def _stopped(self) -> None:
+        if self._cancel_check is not None and self._cancel_check():
+            raise _Cancelled()
 
     def debug(self, msg) -> None:
-        return None
+        self._stopped()
 
     def info(self, msg) -> None:
-        return None
+        self._stopped()
 
     def warning(self, msg) -> None:
+        self._stopped()
         self.messages.append(str(msg))
 
     def error(self, msg) -> None:
+        self._stopped()
         self.messages.append(str(msg))
 
 
@@ -421,6 +509,7 @@ def dump_info_json(
     *,
     flat: bool = False,
     timeout: float | None = None,
+    cancel_check=None,
 ) -> str:
     """Return yt-dlp's info JSON for ``url`` — by whichever route this build can.
 
@@ -435,6 +524,9 @@ def dump_info_json(
     "inspecting the next video is slow while one downloads" feels. The library API
     touches no shared state, so a bundled build reads metadata through it and the
     form answers while a job runs.
+
+    ``cancel_check`` is polled by both routes: the CLI child is terminated, and
+    the library route raises out of yt-dlp's own logger.
     """
     if not use_inprocess():
         args = (
@@ -443,7 +535,9 @@ def dump_info_json(
             else ["--no-warnings", "--no-playlist", "--dump-json"]
         )
         return run_ytdlp_capture(
-            yt_dlp_cmd() + args + [url], timeout=timeout, env=env
+            yt_dlp_cmd() + args + [url],
+            timeout=timeout,
+            cancel_check=cancel_check,
         )
 
     try:
@@ -451,18 +545,28 @@ def dump_info_json(
     except Exception as exc:  # noqa: BLE001
         raise YtdlpUnavailable(f"yt-dlp is not available: {exc}") from exc
 
-    logger = _CollectingLogger()
+    logger = _CollectingLogger(cancel_check)
     try:
+        if cancel_check is not None and cancel_check():
+            raise _Cancelled()
         with yt_dlp.YoutubeDL(_probe_opts(flat, timeout, logger)) as ydl:
             info = ydl.extract_info(url, download=False)
+            if cancel_check is not None and cancel_check():
+                raise _Cancelled()
             if info is None:
                 raise YtdlpFailed(1, "\n".join(logger.messages) or "no information")
             return json.dumps(
                 ydl.sanitize_info(info), ensure_ascii=False, default=str
             )
+    except _Cancelled as exc:
+        raise YtdlpCancelled("yt-dlp inspection canceled") from exc
     except yt_dlp.utils.DownloadError as exc:
+        if cancel_check is not None and cancel_check():
+            raise YtdlpCancelled("yt-dlp inspection canceled") from exc
         raise YtdlpFailed(1, str(exc) or "\n".join(logger.messages)) from exc
     except YtdlpError:
         raise
     except Exception as exc:  # noqa: BLE001 - yt-dlp raises whatever it likes
+        if cancel_check is not None and cancel_check():
+            raise YtdlpCancelled("yt-dlp inspection canceled") from exc
         raise YtdlpFailed(1, f"{type(exc).__name__}: {exc}") from exc

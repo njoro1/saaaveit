@@ -1,0 +1,20 @@
+ffmpeg and ffprobe (LGPL build) — bundled executables
+=====================================================
+
+These executables are FFmpeg 4.4, built from
+https://ffmpeg.org/releases/ffmpeg-4.4.tar.xz
+with Android NDK 28.2.13676358 and the flags recorded in android/THIRD_PARTY.md.
+
+Licence: LGPL-2.1-or-later (FFmpeg core). The build used --disable-gpl and
+--disable-nonfree, so no GPL or non-free component is included, and decoders,
+encoders and filters are disabled (the app only performs stream copy muxing and
+container-level probing).
+
+FFmpeg is Copyright (c) 2000-2021 the FFmpeg developers.
+Source for this exact version: https://ffmpeg.org/releases/ffmpeg-4.4.tar.xz
+Licence text: https://ffmpeg.org/legal.html and the COPYING.LGPLv2.1 file in the
+source tree. A copy of the LGPL is also available at
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+The executables are unpacked to the app's private files directory at runtime and
+are not modified.

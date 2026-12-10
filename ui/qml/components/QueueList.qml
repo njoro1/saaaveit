@@ -35,12 +35,36 @@ AppCard {
 
         AppButton {
             objectName: "queue.clearButton"
-            text: "Clear"
+            text: "Clear others"
             small: true
             variant: "ghost"
+            tooltip: "Remove every waiting or finished job; the running one stays"
             onClicked: appBridge.clearQueue()
         }
     ]
+
+    // The row the user needs to watch: the whole point of the panel is that it
+    // follows the batch. Track it by index and keep it in view as the queue
+    // advances, so job six of eight never runs off the bottom unseen.
+    readonly property int activeIndex: {
+        var items = appBridge.queueRows
+        for (var i = 0; i < items.length; i++) {
+            if (items[i].active)
+                return i
+        }
+        return -1
+    }
+
+    function revealActive() {
+        if (activeIndex < 0)
+            return
+        Qt.callLater(function () {
+            rows.positionViewAtIndex(root.activeIndex, ListView.Beginning)
+        })
+    }
+
+    onActiveIndexChanged: revealActive()
+    Component.onCompleted: revealActive()
 
     ListView {
         id: rows
@@ -68,6 +92,13 @@ AppCard {
             width: rows.width
             implicitHeight: line.implicitHeight + 2 * pad
             readonly property int pad: Theme.comfortable ? 11 : 9
+            // One leg saved, the other failed. The whole job is still "done"
+            // in the model (a batch must carry on), but showing a green check
+            // hides the fact that the subtitle the user picked is missing.
+            readonly property bool partial: (modelData.videoOutcome === "ok"
+                                              && modelData.subtitleOutcome === "failed")
+                                             || (modelData.videoOutcome === "failed"
+                                                 && modelData.subtitleOutcome === "ok")
 
             // What the second line is worth saying, for this job's state.
             readonly property string detail: {
@@ -78,6 +109,10 @@ AppCard {
                 }
                 if (modelData.state === "queued")
                     return picks === "" ? "Waiting" : "Waiting · " + picks
+                if (row.partial)
+                    return modelData.subtitleOutcome === "failed"
+                           ? "Video saved · subtitle failed"
+                           : "Subtitle saved · video failed"
                 return picks === "" ? modelData.stateLabel
                                     : modelData.stateLabel + " · " + picks
             }
@@ -112,9 +147,23 @@ AppCard {
                 StatusMark {
                     objectName: "queue.rowMark"
                     visible: modelData.state !== "running" && modelData.state !== "queued"
-                    status: modelData.outcome === "done" ? "ok"
-                          : (modelData.outcome === "failed" ? "error" : "unchecked")
+                    status: row.partial ? "todo"
+                          : (modelData.outcome === "done" ? "ok"
+                             : (modelData.outcome === "failed" ? "error" : "unchecked"))
                     text: ""
+                }
+
+                // A queue is easier to scan as pictures than as titles, and the
+                // job already carries the cached thumbnail it captured when it
+                // was queued. The pill stays off at this width.
+                MediaThumb {
+                    objectName: "queue.rowThumb"
+                    Layout.preferredWidth: 48
+                    Layout.alignment: Qt.AlignVCenter
+                    source: modelData.thumbnail
+                    duration: modelData.duration
+                    isVideo: modelData.kind !== "subtitle"
+                    glyphSize: 12
                 }
 
                 ColumnLayout {
@@ -140,6 +189,10 @@ AppCard {
                         text: row.detail
                         color: Theme.textMuted
                         font.pixelSize: Theme.fontTiny
+                        // Two lines instead of one aggressive ellipsis: the
+                        // running row has to say what it is and which picks.
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
                         elide: Text.ElideRight
                     }
 
@@ -159,6 +212,37 @@ AppCard {
                     }
                 }
 
+                // The percent belongs to the running row only, and follows the
+                // scalar progress like the bar does. A waiting row never reads
+                // it, so a progress beat costs one delegate, not the list.
+                Label {
+                    id: rowPercent
+                    objectName: "queue.rowPercent"
+                    visible: modelData.state === "running"
+                    text: ""
+                    color: Theme.text
+                    font.pixelSize: Theme.fontTiny
+                    font.family: Theme.monoFont
+                    verticalAlignment: Text.AlignVCenter
+
+                    Binding {
+                        target: rowPercent
+                        property: "text"
+                        value: Math.min(99, appBridge.downloadProgress) + "%"
+                        when: modelData.state === "running"
+                    }
+                }
+
+                AppButton {
+                    objectName: "queue.rowRetry"
+                    visible: modelData.retryable
+                    small: true
+                    variant: "ghost"
+                    text: "Retry"
+                    tooltip: "Re-queue this job with the picks it was committed with"
+                    onClicked: appBridge.retryJob(row.index)
+                }
+
                 AppButton {
                     objectName: "queue.rowAction"
                     small: true
@@ -171,6 +255,7 @@ AppCard {
 
             // The live figure for the one job that has it.
             Rectangle {
+                id: rowTrack
                 objectName: "queue.rowProgress"
                 anchors.bottom: parent.bottom
                 anchors.left: parent.left
@@ -181,11 +266,24 @@ AppCard {
                 color: Theme.inset
 
                 Rectangle {
+                    id: rowFill
                     objectName: "queue.rowProgressFill"
                     height: parent.height
                     radius: parent.radius
-                    width: parent.width * Math.min(100, appBridge.downloadProgress) / 100
                     color: Theme.accent
+                    // Only the running row may look at the bridge. A plain
+                    // binding here makes every delegate re-evaluate - and re-run
+                    // its width animation - on each of the dozen percentage
+                    // lines a second a busy yt-dlp writes.
+                    width: 0
+                    Binding {
+                        target: rowFill
+                        property: "width"
+                        value: rowTrack.width
+                               * Math.min(100, appBridge.downloadProgress) / 100
+                        when: rowTrack.visible
+                        restoreMode: Binding.RestoreBindingOrValue
+                    }
 
                     Behavior on width {
                         enabled: !Theme.reducedMotion

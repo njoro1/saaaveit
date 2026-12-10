@@ -6,9 +6,9 @@ import ".."
 import "../components"
 
 // The one screen that matters: paste a URL, inspect, pick the exact stream in
-// the matrix, choose a subtitle track, save. The reference draws it as a
-// numbered flow beside a sticky summary; QML has no sticky layout, so this page
-// positions the summary beside the scroll view.
+// the matrix, choose a subtitle track, save. The flow sits beside the queue:
+// the inspected video's card carries its own job summary and action, and the
+// right-hand pane is the batch, visible without scrolling past the form.
 Item {
     id: page
 
@@ -17,7 +17,7 @@ Item {
     readonly property bool inspected: appBridge.hasInfo
 
     // Step 2 reads "done" once a *usable* pair is selected - the same fact the
-    // Download button keys on, so the step can never claim more than the panel
+    // Download button keys on, so the step can never claim more than the card
     // will act on.
     readonly property bool hasFormat: !!appBridge.selectedOption.format_selector
 
@@ -28,7 +28,7 @@ Item {
 
     // The reference collapses ``.dl`` to one column under 1000px. Here the rail
     // and the page padding are already spent, so the test is whether the row
-    // still leaves a usable matrix beside the panel.
+    // still leaves a usable matrix beside the queue.
     readonly property bool stacked: host.width < Theme.panelWidth + 480
     readonly property real rowWidth: Math.min(Theme.contentMaxWidth, host.width)
     readonly property real rowX: (host.width - rowWidth) / 2
@@ -36,8 +36,13 @@ Item {
         ? Math.min(Theme.panelWidth, rowWidth) : Theme.panelWidth
     readonly property real flowW: stacked
         ? rowWidth : Math.max(320, rowWidth - Theme.columnGap - panelW)
+    // The queue pane's own height: the queue card when there is work, the
+    // empty-state card otherwise. Only the stacked layout has to reserve it.
+    readonly property real queueHeight: appBridge.queueCount > 0
+        ? Math.min(host.height, queuePane.implicitHeight)
+        : queueEmpty.implicitHeight
     readonly property real flowH: stacked
-        ? Math.max(220, host.height - panel.implicitHeight - Theme.columnGap)
+        ? Math.max(220, host.height - queueHeight - Theme.columnGap)
         : host.height
 
     FolderDialog {
@@ -129,7 +134,7 @@ Item {
                             placeholderText: "Paste a video URL"
                             text: appBridge.url
                             onTextEdited: appBridge.url = text
-                            onAccepted: appBridge.url = text
+                            onAccepted: { appBridge.url = text; appBridge.inspect() }
                         }
 
                         AppButton {
@@ -141,12 +146,15 @@ Item {
                             tooltip: "Take the URL from the clipboard"
                             enabled: !appBridge.infoLoading
                             // ``text`` is bound to the bridge, so assigning
-                            // the bridge fills the field too; the setter
-                            // starts the inspection.
+                            // the bridge fills the field too. A paste is a
+                            // whole address, so it inspects without waiting for
+                            // the typing debounce.
                             onClicked: {
                                 var t = appBridge.clipboardText()
-                                if (t !== "")
+                                if (t !== "") {
                                     appBridge.url = t
+                                    appBridge.inspect()
+                                }
                             }
                         }
 
@@ -159,10 +167,17 @@ Item {
 
                         AppButton {
                             objectName: "download.inspectButton"
-                            text: appBridge.infoLoading ? "Inspecting…" : "Inspect"
-                            variant: "primary"
-                            enabled: !appBridge.infoLoading && appBridge.url !== ""
-                            onClicked: appBridge.inspect()
+                            // One control, two meanings: while a probe runs it
+                            // is the way to stop that probe, not a dead label.
+                            text: appBridge.infoLoading ? "Cancel" : "Inspect"
+                            variant: appBridge.infoLoading ? "danger" : "primary"
+                            tooltip: appBridge.infoLoading
+                                ? "Stop inspecting this URL"
+                                : "Read the formats and subtitle tracks"
+                            enabled: appBridge.infoLoading || appBridge.url !== ""
+                            onClicked: appBridge.infoLoading
+                                ? appBridge.cancelInspection()
+                                : appBridge.inspect()
                         }
                     }
 
@@ -209,6 +224,7 @@ Item {
                             spacing: Theme.lg
 
                             SkeletonBar {
+                                animating: appBridge.infoLoading
                                 Layout.preferredWidth: Theme.heroThumbWidth
                                 Layout.preferredHeight: Math.round(Theme.heroThumbWidth * 9 / 16)
                                 Layout.alignment: Qt.AlignTop
@@ -222,10 +238,12 @@ Item {
                                 spacing: 10
 
                                 SkeletonBar {
+                                    animating: appBridge.infoLoading
                                     Layout.preferredWidth: Math.round(heroSkeleton.textWidth * 0.8)
                                     Layout.preferredHeight: 18
                                 }
                                 SkeletonBar {
+                                    animating: appBridge.infoLoading
                                     Layout.preferredWidth: Math.round(heroSkeleton.textWidth * 0.4)
                                     Layout.preferredHeight: 14
                                 }
@@ -233,243 +251,33 @@ Item {
                         }
                     }
 
-                    Rectangle {
+                    // The identity and the job live in one card: the video,
+                    // the three facts, progress, outcomes and the primary
+                    // action. The queue keeps its own pane beside the flow.
+                    VideoCard {
                         Layout.fillWidth: true
                         Layout.topMargin: 14
-                        visible: page.inspected && !appBridge.infoLoading
-                        opacity: visible ? 1 : 0
-                        implicitHeight: heroRow.implicitHeight + 24
-                        radius: Theme.radiusLg
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
-
-                        Behavior on opacity {
-                            NumberAnimation {
-                                duration: Theme.reducedMotion ? 0 : 140
-                                easing.type: Easing.OutCubic
-                            }
-                        }
-
-                        RowLayout {
-                            id: heroRow
-                            anchors.fill: parent
-                            anchors.margins: 12
-                            // `.hero{gap:16px}`
-                            spacing: Theme.lg
-
-                            MediaThumb {
-                                objectName: "download.mediaThumb"
-                                Layout.preferredWidth: Theme.heroThumbWidth
-                                Layout.alignment: Qt.AlignTop
-                                source: appBridge.videoThumbnail
-                                duration: appBridge.videoDuration
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                Layout.alignment: Qt.AlignTop
-                                spacing: 2
-
-                                Label {
-                                    objectName: "download.heroTitle"
-                                    Layout.fillWidth: true
-                                    text: appBridge.videoTitle
-                                    color: Theme.text
-                                    font.pixelSize: Theme.heroTitleSize
-                                    font.weight: Font.DemiBold
-                                    wrapMode: Text.WordWrap
-                                    lineHeight: 1.3
-                                }
-
-                                Label {
-                                    objectName: "download.heroChannel"
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    visible: appBridge.videoChannel !== ""
-                                    text: appBridge.videoChannel
-                                    color: Theme.textMuted
-                                    font.pixelSize: Theme.fontSmall
-                                    elide: Text.ElideRight
-                                }
-
-                                Flow {
-                                    Layout.fillWidth: true
-                                    // `.chips{margin-top:10px;gap:6px}`
-                                    Layout.topMargin: 10
-                                    spacing: 6
-
-                                    Chip {
-                                        text: appBridge.sourceLanguage !== ""
-                                              ? appBridge.sourceLanguage.toUpperCase() + " audio"
-                                              : "language unknown"
-                                    }
-
-                                    Chip {
-                                        objectName: "download.heroIdChip"
-                                        visible: appBridge.videoId !== ""
-                                        clickable: true
-                                        mono: true
-                                        iconName: "copy"
-                                        text: "ID " + appBridge.videoId
-                                        onClicked: appBridge.copyVideoId()
-
-                                        Accessible.name: "Copy video ID " + appBridge.videoId
-                                    }
-
-                                    Chip {
-                                        visible: appBridge.hasAv1
-                                        text: "AV1"
-                                        tone: appBridge.selectedCodec === "av1" ? "acc" : ""
-                                    }
-                                    Chip {
-                                        visible: appBridge.hasVp9
-                                        text: "VP9"
-                                        tone: appBridge.selectedCodec === "vp9" ? "acc" : ""
-                                    }
-                                    Chip {
-                                        visible: appBridge.hasH264
-                                        text: "H.264"
-                                        tone: appBridge.selectedCodec === "h264" ? "acc" : ""
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 
-                // ============================================== PLAYLIST
+                // ============================================ 1b PLAYLIST
                 // A playlist URL inspects its first video as the representative
-                // the numbered steps below act on; this card is the bulk path:
-                // range in, ticks adjusted, every tick becomes its own job.
-                Rectangle {
-                    objectName: "download.playlistCard"
+                // the numbered steps below act on; this substep is the bulk
+                // path. It is a card of its own because a range of entries has
+                // to be scrolled and ticked as a list, not read as a summary
+                // line under the URL field.
+                StepItem {
+                    objectName: "download.playlistStep"
                     Layout.fillWidth: true
-                    Layout.topMargin: 14
+                    number: 1
+                    badge: "1b"
+                    title: "Playlist"
+                    note: appBridge.playlistUploader
+                    state: appBridge.isPlaylistMode ? "cur" : "lock"
                     visible: appBridge.isPlaylistMode
-                    opacity: visible ? 1 : 0
-                    implicitHeight: playlistColumn.implicitHeight + 24
-                    radius: Theme.radiusLg
-                    color: Theme.surface
-                    border.width: 1
-                    border.color: Theme.border
 
-                    Behavior on opacity {
-                        NumberAnimation {
-                            duration: Theme.reducedMotion ? 0 : 140
-                            easing.type: Easing.OutCubic
-                        }
-                    }
-
-                    ColumnLayout {
-                        id: playlistColumn
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 12
-                        spacing: Theme.sm
-
-                        Label {
-                            objectName: "download.playlistTitle"
-                            Layout.fillWidth: true
-                            text: (appBridge.playlistTitle !== ""
-                                   ? appBridge.playlistTitle : "Playlist")
-                                + " · " + appBridge.playlistCount + " videos"
-                            color: Theme.text
-                            font.pixelSize: Theme.fontBody
-                            font.bold: true
-                            elide: Text.ElideRight
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Theme.sm
-
-                            CompactTextField {
-                                id: playlistRange
-                                objectName: "playlist.rangeField"
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                label: "Range"
-                                placeholderText: "1-10,15 or all"
-                                onAccepted: appBridge.applyPlaylistRange(text)
-                            }
-
-                            AppButton {
-                                objectName: "playlist.applyRangeButton"
-                                text: "Select"
-                                // The same affordance rule as the URL row's
-                                // ``Paste``: a full-size labelled action beside a
-                                // field has to look pressable.
-                                onClicked: appBridge.applyPlaylistRange(
-                                    playlistRange.text)
-                            }
-                        }
-
-                        ListView {
-                            id: playlistList
-                            objectName: "playlist.list"
-                            Layout.fillWidth: true
-                            Layout.minimumHeight: 0
-                            // Sizing off ``contentHeight`` would be circular:
-                            // it only counts delegates that were realised, and
-                            // realisation follows the height.
-                            height: Math.min(240, Math.max(1, count) * 36)
-                            clip: true
-                            model: appBridge.playlistRows
-                            boundsBehavior: Flickable.StopAtBounds
-                            ScrollBar.vertical: AppScrollBar { parent: playlistList }
-
-                            delegate: ItemDelegate {
-                                id: playlistRow
-                                objectName: "playlist.row"
-                                width: playlistList.width
-                                height: 36
-                                padding: 0
-                                background: Rectangle { color: "transparent" }
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    spacing: Theme.sm
-
-                                    CheckBox {
-                                        objectName: "playlist.rowCheck"
-                                        Layout.leftMargin: 4
-                                        checked: modelData.checked
-                                        Accessible.name: modelData.title
-                                        onToggled: appBridge.setPlaylistChecked(
-                                            modelData.index, checked)
-                                    }
-
-                                    Label {
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
-                                        text: (modelData.index + 1) + ". " + modelData.title
-                                        color: Theme.text
-                                        font.pixelSize: Theme.fontSmall
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Label {
-                                        visible: modelData.durationText !== ""
-                                        text: modelData.durationText
-                                        color: Theme.textMuted
-                                        font.pixelSize: Theme.fontTiny
-                                        font.family: Theme.monoFont
-                                    }
-                                }
-                            }
-                        }
-
-                        AppButton {
-                            objectName: "playlist.enqueueButton"
-                            Layout.alignment: Qt.AlignRight
-                            text: "Add " + appBridge.playlistSelectedCount + " to queue"
-                            variant: "primary"
-                            enabled: appBridge.playlistSelectedCount > 0
-                            onClicked: appBridge.downloadPlaylistSelection()
-                        }
+                    PlaylistCard {
+                        Layout.fillWidth: true
                     }
                 }
 
@@ -491,6 +299,7 @@ Item {
                         Accessible.name: "Inspecting formats and subtitle tracks"
 
                         SkeletonBar {
+                            animating: appBridge.infoLoading
                             Layout.fillWidth: true
                             Layout.preferredHeight: 140
                         }
@@ -506,11 +315,16 @@ Item {
                 }
 
                 // ============================================ 3 SUBTITLE
+                // Bulk playlist jobs skip subtitles (a flat enumeration has no
+                // tracks to pick), so this step belongs to the single-video
+                // form only. Save-to moves up to keep the numbers contiguous.
                 StepItem {
+                    objectName: "download.subtitleStep"
                     Layout.fillWidth: true
                     number: 3
                     title: "Subtitle"
                     state: page.step3State
+                    visible: !appBridge.isPlaylistMode
 
                     SubtitleTrackPicker {
                         Layout.fillWidth: true
@@ -529,8 +343,9 @@ Item {
 
                 // ============================================= 4 SAVE TO
                 StepItem {
+                    objectName: "download.saveStep"
                     Layout.fillWidth: true
-                    number: 4
+                    number: appBridge.isPlaylistMode ? 3 : 4
                     title: "Save to"
                     state: page.step4State
                     showConnector: false
@@ -565,27 +380,63 @@ Item {
                     }
                 }
 
-                // The batch goes at the foot of the flow, not beside the
-                // summary: the rail is already full while a job runs, a row
-                // needs the flow's width to put a title beside its action, and
-                // appending here cannot shift the form the user is still filling in.
-                QueueList {
-                    Layout.fillWidth: true
-                    Layout.topMargin: Theme.md
-                }
-
+                // The queue is the page's right-hand pane, so the flow ends at
+                // the last step instead of carrying a list the user has to
+                // scroll to find.
                 Item { Layout.preferredHeight: Theme.lg }
             }
         }
 
-        SummaryPanel {
-            id: panel
+        // ------------------------------------------------------- queue pane
+        // The batch is the one thing that has to stay visible while the form
+        // is being filled in: every job added here appears beside the flow,
+        // not below it.
+        QueueList {
+            id: queuePane
             x: page.stacked
                ? page.rowX + (page.rowWidth - page.panelW) / 2
                : page.rowX + page.flowW + Theme.columnGap
             y: page.stacked ? page.flowH + Theme.columnGap : 0
             width: page.panelW
-            height: implicitHeight
+            // The pane gets the page height, so a long batch scrolls inside
+            // the card rather than running past the status bar.
+            maxListHeight: Math.max(160, host.height - 150)
+        }
+
+        AppCard {
+            id: queueEmpty
+            objectName: "queue.emptyCard"
+            visible: appBridge.queueCount === 0
+            x: queuePane.x
+            y: queuePane.y
+            width: page.panelW
+            title: "Queue"
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                Layout.bottomMargin: 6
+                spacing: 6
+
+                Label {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: "No jobs queued yet."
+                    color: Theme.text
+                    font.pixelSize: Theme.fontSmall
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.WordWrap
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: "Inspect a video, then use Download or Add to queue. Jobs run one at a time and appear here."
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontTiny
+                    wrapMode: Text.WordWrap
+                }
+            }
         }
     }
 }

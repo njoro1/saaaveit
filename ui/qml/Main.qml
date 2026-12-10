@@ -206,6 +206,7 @@ ApplicationWindow {
             StatusBar {
                 Layout.fillWidth: true
                 onLogRequested: window.openLog()
+                onDownloadRequested: window.goTo(0)
             }
         }
     }

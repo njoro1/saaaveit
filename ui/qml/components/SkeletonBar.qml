@@ -16,12 +16,20 @@ Rectangle {
     color: Theme.surfaceAlt
     clip: true
 
+    // Callers hide a whole skeleton by making its container invisible, which
+    // does not touch this item's own ``visible`` - and an infinite animation on
+    // an unseen bar still costs a frame every frame. The container's condition
+    // is handed down instead.
+    property bool animating: true
+
     Rectangle {
         id: sweep
+        objectName: "skeleton.sweep"
         // Parked off the left edge: with reduced motion the bar is simply the
         // flat `s2` track, never a half-lit gradient.
         x: -width
         y: 0
+        visible: root.animating
         width: root.width * 2
         height: root.height
         gradient: Gradient {
@@ -32,7 +40,7 @@ Rectangle {
         }
 
         SequentialAnimation on x {
-            running: !Theme.reducedMotion && root.width > 0
+            running: root.animating && !Theme.reducedMotion && root.width > 0
             loops: Animation.Infinite
             NumberAnimation {
                 from: -sweep.width

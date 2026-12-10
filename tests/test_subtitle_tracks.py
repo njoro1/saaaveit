@@ -120,7 +120,7 @@ class TestInspectVideoPayload:
         monkeypatch.setattr(
             media_source,
             "_yt_dlp_json",
-            lambda url: {
+            lambda url, **kwargs: {
                 **_info(),
                 "title": "A video",
                 "formats": [],

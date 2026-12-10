@@ -20,6 +20,7 @@ KeyValue 1.0 KeyValue.qml
 LibraryDrawer 1.0 LibraryDrawer.qml
 LogDialog 1.0 LogDialog.qml
 MediaThumb 1.0 MediaThumb.qml
+PlaylistCard 1.0 PlaylistCard.qml
 QueueList 1.0 QueueList.qml
 ReadinessChecklist 1.0 ReadinessChecklist.qml
 SegmentedControl 1.0 SegmentedControl.qml
@@ -30,4 +31,4 @@ StatusBar 1.0 StatusBar.qml
 StatusMark 1.0 StatusMark.qml
 StepItem 1.0 StepItem.qml
 SubtitleTrackPicker 1.0 SubtitleTrackPicker.qml
-SummaryPanel 1.0 SummaryPanel.qml
+VideoCard 1.0 VideoCard.qml

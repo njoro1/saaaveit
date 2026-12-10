@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Adaptive-icon safe zone: keep artwork within the center 66dp of the 108dp
+  canvas. The source foreground is full-bleed, so inset it to avoid clipping.
+-->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_launcher_foreground"
+    android:insetLeft="16.7%"
+    android:insetTop="16.7%"
+    android:insetRight="16.7%"
+    android:insetBottom="16.7%" />

@@ -1,0 +1,13 @@
+1.0.0 (version code 1) - first Android release
+
+Core flow: paste a URL, inspect formats and subtitle tracks, pick one of each,
+save the video first and the subtitle second. Each leg reports its own outcome;
+a partial result can be retried with only the missing leg. One download at a
+time, cancellable. Download history and settings, dark/light themes, five
+accents and reduced motion.
+
+No account, no telemetry, no endpoint beyond the video host. GPLv3; one signed
+APK for GitHub Releases and F-Droid.
+
+v1 covers the core flow only: no command palette or quick-actions sheet on
+mobile, no CLI, no playlist browser.

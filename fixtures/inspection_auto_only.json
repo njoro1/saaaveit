@@ -1,0 +1,87 @@
+{
+  "title": "Compilers Lecture 02 — Parsing",
+  "videoId": "abcdefghijk",
+  "thumbnail": "https://example.com/t2.jpg",
+  "duration": 3725,
+  "uploader": "Some Channel",
+  "language": "pt",
+  "codecs": ["h264"],
+  "resolutions": [720, 360],
+  "formats": [
+    {
+      "key": "best",
+      "codec": "",
+      "height": null,
+      "ext": "",
+      "fps": 0,
+      "sizeBytes": 0,
+      "mergeRequired": false,
+      "label": "Best available (any codec)"
+    },
+    {
+      "key": "v:22",
+      "codec": "h264",
+      "height": 720,
+      "ext": "mp4",
+      "fps": 30,
+      "sizeBytes": 180000000,
+      "mergeRequired": false,
+      "label": "720p · H.264 · mp4 · 30fps"
+    },
+    {
+      "key": "v:18",
+      "codec": "h264",
+      "height": 360,
+      "ext": "mp4",
+      "fps": 30,
+      "sizeBytes": 40000000,
+      "mergeRequired": false,
+      "label": "360p · H.264 · mp4 · 30fps"
+    }
+  ],
+  "subtitleTracks": [
+    {
+      "code": "de",
+      "name": "German (auto-generated)",
+      "kind": "auto",
+      "label": "German (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "en",
+      "name": "English (auto-generated)",
+      "kind": "auto",
+      "label": "English (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "es",
+      "name": "Spanish (auto-generated)",
+      "kind": "auto",
+      "label": "Spanish (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "fr",
+      "name": "French (auto-generated)",
+      "kind": "auto",
+      "label": "French (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "ja",
+      "name": "Japanese (auto-generated)",
+      "kind": "auto",
+      "label": "Japanese (auto-generated) · auto",
+      "isOriginal": false
+    },
+    {
+      "code": "pt-BR",
+      "name": "Portuguese (Brazil)",
+      "kind": "auto",
+      "label": "Portuguese (Brazil) · auto",
+      "isOriginal": true
+    }
+  ],
+  "defaultSubtitleTrack": "pt-BR"
+}

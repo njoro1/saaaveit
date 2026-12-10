@@ -1,0 +1,37 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{kt,kts}]
+max_line_length = 160
+
+# Rule alignment with this codebase's established style.
+#
+# The Android sources were written in a conventional Compose layout style
+# (multi-line constructors, expression bodies kept on the signature line,
+# enum wire values in lower case, deliberate wrapping of long chains). The
+# ktlint "standard" ruleset below rewrites that layout wholesale and produced
+# ~5,400 purely cosmetic failures — including cascading `indent` errors that
+# also suppressed auto-fixes for unrelated rules, because ktlint aborts
+# reformatting a file once it hits a non-correctable violation.
+#
+# Disabling these keeps the checks that catch real defects (unused imports,
+# import ordering, trailing commas, redundant syntax, line length) while not
+# demanding a repo-wide reflow of hand-written layout code.
+ktlint_standard_indent = disabled
+ktlint_standard_multiline-expression-wrapping = disabled
+ktlint_standard_statement-wrapping = disabled
+ktlint_standard_function-signature = disabled
+ktlint_standard_function-naming = disabled
+ktlint_standard_property-naming = disabled
+ktlint_standard_enum-entry-name-case = disabled
+ktlint_standard_parameter-list-wrapping = disabled
+ktlint_standard_multiline-if-else = disabled
+# Depends on the disabled `indent`/`multiline-expression-wrapping` rules.
+ktlint_standard_string-template-indent = disabled

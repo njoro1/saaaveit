@@ -301,6 +301,14 @@ class TestCombinedDownload:
         assert ready.videoOutcome == "ok"
         assert ready.subtitleOutcome == "failed"
         assert ready.history and ready.history[0]["kind"] == "video"
+        # A missing subtitle must not be reported as a completed download, and
+        # must not retire the primary button the user needs to retry it.
+        assert ready.primaryAction == "download"
+        assert "subtitle" in ready.statusMessage.lower()
+        assert "could not be downloaded" in ready.statusMessage
+        row = ready.queueRows[0]
+        assert row["videoOutcome"] == "ok"
+        assert row["subtitleOutcome"] == "failed"
 
     def test_no_subtitle_selected_downloads_video_only(
         self, ready, tmp_path, monkeypatch
@@ -427,6 +435,139 @@ class TestCancel:
         assert "cancel" in ready.statusMessage.lower()
 
 
+class TestSilentSuccess:
+    """A run that names no file saved nothing, whatever its exit code said."""
+
+    def test_an_unnamed_output_is_a_failure_not_an_empty_saved_line(
+        self, ready, monkeypatch
+    ):
+        monkeypatch.setattr(
+            media_source, "download_video",
+            lambda url, selector, out, **kw: "")
+        ready.selectedSubtitleTrack = ""
+
+        ready.download()
+        assert _wait(lambda: not ready.downloadRunning), ready.downloadStatus
+        assert ready.videoOutcome == "failed"
+        assert ready.statusState == "failed"
+        assert ready.downloadedVideo == ""
+        assert ready.historyCount == 0
+        assert "no file" in ready.statusMessage.lower(), ready.statusMessage
+
+
+class TestChildProcessIsStopped:
+    """``cancel`` asks; a child that ignores the ask is made to stop."""
+
+    class _Proc:
+        def __init__(self, replies: bool) -> None:
+            self.replies = replies
+            self.terminated = False
+            self.killed = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def poll(self):
+            return 0 if (self.replies or self.killed) else None
+
+        def kill(self) -> None:
+            self.killed = True
+
+    def _worker(self, proc):
+        from app.workers import DownloadWorker
+
+        worker = DownloadWorker("video", "https://example.it/watch?v=abc")
+        worker.proc_ref["proc"] = proc
+        return worker
+
+    def test_asking_stops_a_listening_child_without_killing_it(self):
+        worker = self._worker(self._Proc(replies=True))
+        worker.cancel()
+        assert worker.canceled is True
+        assert worker.proc_ref["proc"].terminated is True
+        assert worker.proc_ref["proc"].killed is False
+
+    def test_a_child_that_ignored_the_ask_is_forced_down(self):
+        proc = self._Proc(replies=False)
+        worker = self._worker(proc)
+        worker.cancel()
+        assert proc.killed is False, "the kill belongs to the follow-up, not now"
+        worker.kill_child()
+        assert proc.killed is True
+
+    def test_killing_a_finished_child_is_harmless(self):
+        proc = self._Proc(replies=True)
+        worker = self._worker(proc)
+        worker.kill_child()
+        assert proc.killed is False
+
+    def test_nothing_is_killed_when_no_child_ran(self):
+        worker = self._worker(None)
+        worker.cancel()
+        worker.kill_child()
+        assert worker.canceled is True
+
+
+class TestQuitDuty:
+    """``shutdown`` is the last write and the last chance to stop a child."""
+
+    class _Proc:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def poll(self):
+            return None if not self.killed else 0
+
+        def kill(self) -> None:
+            self.killed = True
+
+    def test_a_pending_inspection_never_fires_after_quit(self, bridge, monkeypatch):
+        probed = []
+        monkeypatch.setattr(
+            bridge, "_start_video_inspection", lambda url: probed.append(url))
+
+        bridge.url = URL_A
+        assert bridge._inspect_timer.isActive(), "typing should arm the beat"
+        bridge.shutdown()
+        assert bridge._inspect_timer.isActive() is False
+        # Longer than the debounce: the beat is disarmed, not merely late.
+        _wait(lambda: False, timeout=0.8)
+        assert probed == []
+
+    def test_a_stubborn_child_is_stopped_on_the_way_out(self, bridge):
+        from app.workers import DownloadWorker
+
+        proc = self._Proc()
+        worker = DownloadWorker("video", URL_A)
+        worker.proc_ref["proc"] = proc
+        bridge._video_worker = worker
+
+        bridge.shutdown()
+
+        assert worker.canceled is True
+        assert proc.terminated is True
+        assert proc.killed is True, "a child that ignored the ask must be forced down"
+
+    def test_quit_leaves_nothing_unwritten(self, bridge, tmp_path, monkeypatch):
+        writes = []
+        real_sync = bridge._settings.sync
+        monkeypatch.setattr(
+            bridge._settings, "sync", lambda: (writes.append(1), real_sync())[1])
+        path = tmp_path / "a.mp4"
+        path.write_bytes(b"x")
+        _record(bridge, path)
+        assert bridge.dirty is True
+
+        bridge.shutdown()
+
+        assert bridge.dirty is False
+        assert writes, "quit is the flush the debounce was counting on"
+
+
 class TestQueue:
     """Commit several jobs while the first is still running; they go one at a time."""
 
@@ -520,6 +661,25 @@ class TestQueue:
         release.set()
         assert _wait(lambda: _settled(ready)), ready.downloadStatus
         assert _states(ready) == ["done"]
+
+    def test_a_refused_repeat_is_announced_as_an_event(
+        self, ready, request, tmp_path, monkeypatch
+    ):
+        """A refusal changes no count, so the card can only show it as an event."""
+        calls, _, release = _blocking_fakes(request, monkeypatch, tmp_path)
+
+        ready.download()
+        assert _wait(lambda: calls == [URL_A])
+        seen: list[str] = []
+        ready.queueRejected.connect(seen.append)
+        ready.download()
+
+        assert ready.queueCount == 1
+        assert len(seen) == 1, seen
+        assert "already" in seen[0].lower()
+
+        release.set()
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
 
     def test_a_finished_row_does_not_block_queuing_the_same_video_again(
         self, ready, request, tmp_path, monkeypatch
@@ -652,7 +812,7 @@ class TestQueue:
 
         monkeypatch.setattr(
             media_source, "inspect_video",
-            lambda url: _payload(video_id="abcdefghijk", title="Second video"),
+            lambda url, **kwargs: _payload(video_id="abcdefghijk", title="Second video"),
         )
         monkeypatch.setattr(workers, "cache_thumbnail", lambda *a, **k: "")
         ready._download_running = True
@@ -780,7 +940,7 @@ class TestCompletedAction:
         assert ready.primaryAction == "completed"
         monkeypatch.setattr(
             media_source, "inspect_video",
-            lambda url: _payload(video_id="zzzzzzzzzzz", title="Third video"),
+            lambda url, **kwargs: _payload(video_id="zzzzzzzzzzz", title="Third video"),
         )
         monkeypatch.setattr(workers, "cache_thumbnail", lambda *a, **k: "")
 
@@ -816,6 +976,127 @@ class TestCompletedAction:
 
         assert fired, "the button was never asked what it means now"
         assert ready.primaryAction == "download"
+
+
+class TestQueueRetry:
+    """A failed row is a task, not just a record: its picks can be re-run."""
+
+    def test_a_failed_job_is_retried_with_the_same_picks(self, ready, monkeypatch, tmp_path):
+        calls: list[tuple] = []
+
+        def video(url, selector, out, **kwargs):
+            calls.append((url, selector))
+            if len(calls) == 1:
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            path = tmp_path / "Retried.mp4"
+            path.write_bytes(b"v")
+            return str(path)
+
+        monkeypatch.setattr(media_source, "download_video", video)
+        monkeypatch.setattr(
+            media_source, "download_subtitle", lambda *a, **k: None)
+        ready.selectedSubtitleTrack = ""
+        original = ready._selector()
+        ready.download()
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        assert _states(ready) == ["failed"]
+        assert ready.queueRows[0]["retryable"] is True
+
+        ready.retryJob(0)
+        assert "Downloading" in ready.statusMessage, "the retry starts at once"
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        assert _states(ready) == ["done"]
+        assert len(calls) == 2, "the retry must actually run the video again"
+        assert calls[1] == calls[0], "the retry must reuse the committed selector"
+        assert ready._queue[0].format_selector == original
+
+    def test_a_missing_subtitle_retries_only_that_leg(self, ready, monkeypatch, tmp_path):
+        video_calls: list[str] = []
+        sub_calls: list[tuple] = []
+
+        def video(url, selector, out, **kwargs):
+            video_calls.append(url)
+            path = tmp_path / "Video.mp4"
+            path.write_bytes(b"v")
+            return str(path)
+
+        def sub(url, lang, out, kind="", **kwargs):
+            sub_calls.append((lang, kind, out))
+            if len(sub_calls) == 1:
+                raise RuntimeError("The ja subtitle track could not be downloaded.")
+            path = tmp_path / "Video.ja.srt"
+            path.write_text("1\n", encoding="utf-8")
+            return str(path)
+
+        monkeypatch.setattr(media_source, "download_video", video)
+        monkeypatch.setattr(media_source, "download_subtitle", sub)
+        ready.download()
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        row = ready.queueRows[0]
+        assert row["videoOutcome"] == "ok"
+        assert row["subtitleOutcome"] == "failed"
+        assert row["retryable"] is True
+
+        ready.retryJob(0)
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        assert len(video_calls) == 1, "a subtitle retry must not re-fetch the video"
+        assert len(sub_calls) == 2
+        retried = ready._queue[0]
+        assert retried.kind == "subtitle"
+        assert retried.subtitle_lang == "ja"
+        assert retried.format_selector == ""
+        assert ready.queueRows[0]["savedSubtitle"] != ""
+
+    def test_a_failed_video_with_a_saved_subtitle_retries_video_only(
+        self, ready, monkeypatch, tmp_path
+    ):
+        video_calls: list[str] = []
+        sub_calls: list[str] = []
+
+        def video(url, selector, out, **kwargs):
+            video_calls.append(url)
+            if len(video_calls) == 1:
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            path = tmp_path / "Video.mp4"
+            path.write_bytes(b"v")
+            return str(path)
+
+        def sub(url, lang, out, kind="", **kwargs):
+            sub_calls.append(lang)
+            path = tmp_path / "Video.ja.srt"
+            path.write_text("1\n", encoding="utf-8")
+            return str(path)
+
+        monkeypatch.setattr(media_source, "download_video", video)
+        monkeypatch.setattr(media_source, "download_subtitle", sub)
+        ready.download()
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        row = ready.queueRows[0]
+        assert row["videoOutcome"] == "failed"
+        assert row["subtitleOutcome"] == "ok"
+        assert row["retryable"] is True
+
+        ready.retryJob(0)
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        assert len(video_calls) == 2
+        assert len(sub_calls) == 1, "a video retry must not re-fetch a good subtitle"
+        assert ready._queue[0].subtitle_leg_wanted is False
+
+    def test_a_fully_saved_job_is_not_retryable(self, ready, monkeypatch, tmp_path):
+        def video(url, selector, out, **kwargs):
+            path = tmp_path / "Video.mp4"
+            path.write_bytes(b"v")
+            return str(path)
+
+        monkeypatch.setattr(media_source, "download_video", video)
+        monkeypatch.setattr(media_source, "download_subtitle", lambda *a, **k: None)
+        ready.selectedSubtitleTrack = ""
+        ready.download()
+        assert _wait(lambda: _settled(ready)), ready.downloadStatus
+        assert ready.queueRows[0]["retryable"] is False
+        ready.retryJob(0)
+        assert ready.queueCount == 1
+        assert _states(ready) == ["done"]
 
 
 class TestCoalescedNotifications:
@@ -899,7 +1180,7 @@ class TestInspectionSuperseded:
         stall = threading.Event()
         request.addfinalizer(stall.set)
 
-        def fake_inspect(url: str) -> dict:
+        def fake_inspect(url: str, **kwargs) -> dict:
             calls.append(url)
             if len(calls) == 1:
                 # The first read hangs, the way a slow or retried request does.
@@ -933,7 +1214,7 @@ class TestInspectionSuperseded:
         request.addfinalizer(release.set)
         calls: list[str] = []
 
-        def fake_inspect(url: str) -> dict:
+        def fake_inspect(url: str, **kwargs) -> dict:
             calls.append(url)
             if len(calls) == 1:
                 assert release.wait(10), "the stalled inspection never unblocked"
@@ -951,6 +1232,210 @@ class TestInspectionSuperseded:
         time.sleep(0.4)  # give the stale worker time to deliver, if it were to
         assert ready.videoId == _vid(URL_C)
         assert ready.videoTitle == "Video lmnopqrstuv"
+
+
+class TestCancelInspection:
+    """The Cancel face of the Inspect button: stop the probe, keep the URL."""
+
+    def test_cancel_stops_the_probe_and_clears_the_throbber(
+        self, ready, request, monkeypatch
+    ):
+        from app import workers
+
+        started = threading.Event()
+        stopped = threading.Event()
+        release = threading.Event()
+        request.addfinalizer(release.set)
+
+        def fake_inspect(url: str, cancel_check=None) -> dict:
+            started.set()
+            while not release.wait(0.01):
+                if cancel_check is not None and cancel_check():
+                    stopped.set()
+                    raise RuntimeError("Inspection canceled.")
+            return _payload(video_id="abcdefghijk", title="Second video")
+
+        monkeypatch.setattr(media_source, "inspect_video", fake_inspect)
+        monkeypatch.setattr(workers, "cache_thumbnail", lambda *a, **k: "")
+
+        ready._url = URL_B
+        ready.inspect()
+        assert _wait(started.is_set), "the inspection never started"
+        assert ready.infoLoading is True
+
+        ready.cancelInspection()
+
+        assert ready.infoLoading is False
+        assert ready.url == URL_B, "cancelling must not throw the URL away"
+        assert _wait(stopped.is_set), "the worker was never told to stop"
+        assert ready.statusState == "cancelled"
+        assert "cancel" in ready.statusMessage.lower()
+
+    def test_a_late_result_cannot_fill_a_cancelled_form(
+        self, ready, request, monkeypatch
+    ):
+        """The worker can win the race; the generation token must still drop it."""
+        from app import workers
+
+        started = threading.Event()
+        release = threading.Event()
+        request.addfinalizer(release.set)
+
+        def fake_inspect(url: str, cancel_check=None) -> dict:
+            started.set()
+            assert release.wait(10), "the probe never unblocked"
+            return _payload(video_id="abcdefghijk", title="Second video")
+
+        monkeypatch.setattr(media_source, "inspect_video", fake_inspect)
+        monkeypatch.setattr(workers, "cache_thumbnail", lambda *a, **k: "")
+
+        ready._url = URL_B
+        ready.inspect()
+        assert _wait(started.is_set)
+
+        ready.cancelInspection()
+        release.set()
+        time.sleep(0.3)  # give the stale worker time to deliver, if it could
+
+        assert ready.infoLoading is False
+        assert ready.videoId == "dQw4w9WgXcQ", "a cancelled probe installed its result"
+        assert ready.statusState == "cancelled"
+
+
+class TestUrlTyping:
+    """A whole address is probed once; typing it is not ten probes."""
+
+    def _recorder(self, monkeypatch) -> list:
+        from app import workers
+
+        calls: list[str] = []
+
+        def fake_inspect(url: str, **kwargs) -> dict:
+            calls.append(url)
+            return _payload(video_id=_vid(url), title=f"Video {_vid(url)}")
+
+        monkeypatch.setattr(media_source, "inspect_video", fake_inspect)
+        monkeypatch.setattr(workers, "cache_thumbnail", lambda *a, **k: "")
+        return calls
+
+    def test_typing_probes_once_when_the_pause_lands(
+        self, bridge, tmp_path, monkeypatch
+    ):
+        from PySide6.QtWidgets import QApplication
+
+        calls = self._recorder(monkeypatch)
+        bridge._download_dir = str(tmp_path)
+        for size in range(6, len(URL_A), 6):
+            bridge.url = URL_A[:size]
+            QApplication.processEvents()
+            time.sleep(0.02)  # every keystroke restarts the beat
+        bridge.url = URL_A
+        assert calls == [], f"probed mid-typing: {calls}"
+        assert _wait(lambda: calls == [URL_A], 3.0), calls
+        time.sleep(0.4)
+        assert calls == [URL_A], f"more than one probe for one address: {calls}"
+        assert bridge.videoId == _vid(URL_A)
+
+    def test_an_explicit_inspect_skips_the_beat(
+        self, bridge, tmp_path, monkeypatch
+    ):
+        """Enter, Paste and the Inspect button must not wait behind a timer.
+
+        They also must not add a second probe: asking explicitly cancels the
+        pending one rather than joining it.
+        """
+        calls = self._recorder(monkeypatch)
+        bridge._download_dir = str(tmp_path)
+        bridge.url = URL_A
+        bridge.inspect()
+        assert _wait(lambda: calls == [URL_A], 3.0), calls
+        time.sleep(0.4)
+        assert calls == [URL_A], calls
+
+    def test_clearing_the_field_cancels_a_pending_probe(
+        self, bridge, tmp_path, monkeypatch
+    ):
+        calls = self._recorder(monkeypatch)
+        bridge._download_dir = str(tmp_path)
+        bridge.url = URL_A
+        bridge.clearSource()
+        assert bridge.url == ""
+        time.sleep(0.9)
+        assert calls == [], calls
+
+
+class TestYtdlpUpdateSurface:
+    """The silent updater is a readout, not a dialog or a second ready gate."""
+
+    def test_an_update_is_shown_on_the_ytdlp_readiness_row(
+        self, bridge, monkeypatch
+    ):
+        from app import bridge as bridge_module
+
+        monkeypatch.setattr(bridge_module, "yt_dlp_available", lambda: True)
+        monkeypatch.setattr(media_source, "_ffmpeg_exe", lambda: "C:/ffmpeg.exe")
+        bridge._on_update_done(json.dumps({
+            "state": "updated", "version": "2026.11.20",
+            "latest": "2026.11.20", "detail": "",
+        }))
+        assert bridge.ytdlpUpdateState == "updated"
+        assert bridge.ytdlpUpdateVersion == "2026.11.20"
+        assert bridge.ytdlpUpdateBusy is False
+        row = next(r for r in bridge.readinessRows if r["id"] == "ytdlp")
+        assert "2026.11.20" in row["detail"]
+        assert "just updated" in row["detail"]
+        assert row["state"] == "ok"
+
+    def test_a_second_check_is_ignored_while_one_runs(self, bridge):
+        bridge._update_busy = True
+        bridge.checkYtdlpUpdate()
+        assert bridge.ytdlpUpdateState == "idle"
+
+
+class TestReadinessCost:
+    """Readiness is a handful of disk probes, not one per binding."""
+
+    def test_the_tool_probes_are_answered_once(self, bridge, monkeypatch):
+        from app import bridge as bridge_module
+
+        hits: list[str] = []
+
+        def counted(name, value):
+            def probe(*_a):
+                hits.append(name)
+                return value
+            return probe
+
+        monkeypatch.setattr(bridge_module, "yt_dlp_available",
+                            counted("ytdlp", True))
+        monkeypatch.setattr(media_source, "_ffmpeg_exe",
+                            counted("ffmpeg", "C:/ffmpeg.exe"))
+        monkeypatch.setattr(bridge_module, "_is_writable_dir",
+                            lambda _p: True)
+
+        for _ in range(5):
+            rows = bridge.readinessRows
+        assert hits == ["ytdlp", "ffmpeg"], hits
+        assert all(row["state"] == "ok" for row in rows), rows
+
+    def test_the_folder_is_probed_again_only_when_it_moves(
+        self, bridge, tmp_path, monkeypatch
+    ):
+        from app import bridge as bridge_module
+
+        seen: list[str] = []
+
+        def probe(path: str) -> bool:
+            seen.append(path)
+            return True
+
+        monkeypatch.setattr(bridge_module, "_is_writable_dir", probe)
+        bridge.readinessRows
+        bridge.readinessRows
+        assert seen == [bridge.downloadDir], seen
+        bridge._download_dir = str(tmp_path)
+        bridge.readinessRows
+        assert seen == [seen[0], str(tmp_path)], seen
 
 
 class TestValidation:
@@ -1203,6 +1688,20 @@ class TestPlaylist:
         assert bridge.isPlaylistMode is False
         assert bridge.playlistRows == []
 
+    def test_a_refused_playlist_add_is_announced_once(self, bridge, monkeypatch):
+        """Ten refusals should not become ten toasts for one click."""
+        _probe(bridge, monkeypatch, _playlist_payload())
+        monkeypatch.setattr(bridge, "_start_job", lambda job: None)
+        bridge.applyPlaylistRange("all")
+        bridge.downloadPlaylistSelection()
+        before = len(bridge._queue)
+        seen: list[str] = []
+        bridge.queueRejected.connect(seen.append)
+        bridge.downloadPlaylistSelection()  # same ticks, same videos
+        assert len(bridge._queue) == before
+        assert len(seen) == 1, seen
+        assert "of" in seen[0], seen[0]
+
     def test_duplicates_are_refused_like_any_other_job(self, bridge, monkeypatch):
         _probe(bridge, monkeypatch, _playlist_payload())
         monkeypatch.setattr(bridge, "_start_job", lambda job: None)
@@ -1279,15 +1778,122 @@ class TestSettingsPersistence:
         path.write_bytes(b"x")
         _record(bridge, path)
         assert len(bridge.history) == 1
+        # The write is on a beat, not on the click, so nothing is on disk yet.
+        assert bridge.dirty is True
+
+        from app.bridge import DownloaderBridge
+
+        bridge.shutdown()
+        reopened = DownloaderBridge()
+        assert [row["path"] for row in reopened.history] == [str(path)]
+
+    def test_a_queued_job_survives_a_restart(self, ready, monkeypatch):
+        # The lane is closed so the job stays queued; the point is the write,
+        # not the download.
+        monkeypatch.setattr(ready, "_pump", lambda: None)
+        ready.download()
+        assert ready.queueCount == 1
+
+        ready.shutdown()
 
         from app.bridge import DownloaderBridge
 
         reopened = DownloaderBridge()
-        assert [row["path"] for row in reopened.history] == [str(path)]
+        assert [row["url"] for row in reopened.queueRows] == [URL_A]
 
     def test_organisation_and_application_are_this_app_only(self):
         assert store.ORGANISATION == "Saaaveit"
         assert store.APPLICATION == "Saaaveit"
+
+
+class TestLibraryRows:
+    """A library read builds the rows once; a click must not re-ask the disk."""
+
+    @staticmethod
+    def _spy(monkeypatch) -> list:
+        """Every ``os.path.isfile`` from here on, recorded rather than hidden."""
+        seen = []
+        real = os.path.isfile
+
+        def probe(path):
+            seen.append(str(path))
+            return real(path)
+
+        monkeypatch.setattr(os.path, "isfile", probe)
+        return seen
+
+    def test_a_second_read_asks_the_disk_nothing(self, bridge, tmp_path, monkeypatch):
+        for name in ("a.mp4", "b.mp4", "c.mp4"):
+            path = tmp_path / name
+            path.write_bytes(b"x")
+            _record(bridge, path)
+        assert len(bridge.history) == 3
+
+        seen = self._spy(monkeypatch)
+        assert bridge.history == bridge.history
+        assert bridge.history
+        assert seen == [], "the rows were rebuilt, not read"
+
+    def test_a_click_moves_a_number_not_two_hundred_rows(self, bridge, tmp_path, monkeypatch):
+        path = tmp_path / "a.mp4"
+        path.write_bytes(b"x")
+        _record(bridge, path)
+        bridge.history
+
+        seen = self._spy(monkeypatch)
+        listed = []
+        picked = []
+        bridge.historyChanged.connect(lambda: listed.append(1))
+        bridge.historySelectionChanged.connect(lambda: picked.append(1))
+        bridge.selectHistory(0)
+
+        assert bridge.selectedHistoryIndex == 0
+        assert seen == []
+        assert listed == [], "the list did not change; saying so rebuilds it"
+        assert picked == [1]
+        # The highlight is the index; a row that carried its own flag would have
+        # to be rebuilt - and re-stat'd - for every click.
+        assert "selected" not in bridge.history[0]
+
+    def test_a_new_download_reprices_the_list(self, bridge, tmp_path):
+        first = tmp_path / "a.mp4"
+        first.write_bytes(b"x")
+        _record(bridge, first)
+        assert [r["path"] for r in bridge.history] == [str(first)]
+
+        second = tmp_path / "b.mp4"
+        second.write_bytes(b"x")
+        _record(bridge, second)
+
+        rows = bridge.history
+        assert [r["path"] for r in rows] == [str(second), str(first)]
+        assert [r["index"] for r in rows] == [0, 1]
+
+    def test_a_removed_row_renumbers_what_is_left(self, bridge, tmp_path):
+        for name in ("a.mp4", "b.mp4"):
+            path = tmp_path / name
+            path.write_bytes(b"x")
+            _record(bridge, path)
+        bridge.history
+
+        bridge.removeHistory(0)
+
+        rows = bridge.history
+        assert [r["index"] for r in rows] == [0]
+        assert rows[0]["name"] == "a.mp4"
+
+    def test_a_missing_file_admits_it_when_asked_to_open(self, bridge, tmp_path):
+        path = tmp_path / "a.mp4"
+        path.write_bytes(b"x")
+        _record(bridge, path)
+        assert bridge.history[0]["exists"] is True
+
+        path.unlink()
+        # The click is the app's proof; the cached row learns from it.
+        bridge.launchFile(0)
+
+        assert bridge.history[0]["exists"] is False
+        assert "missing" in bridge.statusMessage.lower()
 
 
 class TestMediaIdentity:
@@ -1398,6 +2004,44 @@ class TestFormatMatrixSelection:
         before = wide.selectedFormatLabel
         wide.pickFormat("av1", 1080)
         assert wide.selectedFormatLabel == before
+
+    def test_every_painted_row_a_selector_actually_serves(self, bridge):
+        """The matrix and the primary button may never disagree.
+
+        Whatever cell ``formatRows`` paints as selected must resolve to an
+        option with a real selector, otherwise one half of the form offers a
+        pair and the other half refuses it — the "preselected yet it says
+        pick a format" state.
+        """
+        matrix, best = media_source._build_matrix([
+            {"vcodec": "avc1.42001E", "acodec": "mp4a.40.2",
+             "height": 360, "tbr": 600, "ext": "mp4", "filesize": 40_000_000,
+             "fps": 30},  # combined, no format_id
+            {"format_id": "137", "ext": "mp4", "height": 1080,
+             "vcodec": "avc1.640028", "acodec": "none", "tbr": 4500,
+             "filesize": 36_000_000, "fps": 30},
+            {"format_id": "140", "ext": "m4a", "height": None,
+             "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 128,
+             "filesize": 4_000_000},
+        ])[2:]
+        _set_url(bridge, "https://example.com/video?v=missingformatid")
+        _install(bridge, {
+            "title": "Test video", "video_id": "abcdefghijk",
+            "language": "en",
+            "codecs": sorted(matrix), "resolutions": [360, 1080],
+            "matrix": matrix, "best": best,
+            "codecs_available": {"av1": False, "vp9": False, "h264": True},
+            "subtitle_tracks": [],
+            "default_subtitle_track": "",
+        })
+
+        for codec in ("best", "h264"):
+            for resolution in ("best", "360", "1080"):
+                bridge.pickFormat(codec, resolution)
+                selected = [row for row in bridge.formatRows if row["selected"]]
+                if selected:
+                    assert bridge.selectedOption.get("format_selector"), (
+                        f"a painted selection at {selected} offered no selector")
 
 
 class TestLibraryRowActions:

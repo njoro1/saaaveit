@@ -19,11 +19,17 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+
+# Guards the one-shot ``ffmpeg.exe`` staging below: downloads run on worker
+# threads, and two of them naming the same bundled binary must not race.
+_FFMPEG_COPY_LOCK = threading.Lock()
 
 
 # yt-dlp invocation (subprocess, or in-process when frozen) — see src/ytdlp.py.
 from .ytdlp import (
+    YtdlpCancelled,
     YtdlpError,
     YtdlpFailed,
     YtdlpTimeout,
@@ -106,6 +112,11 @@ def _ensure_ffmpeg_exe_named(binary: str) -> str:
     discovered binary is not already named ``ffmpeg.exe``, copy it next to
     itself (or into a writable temp dir when the frozen bundle is read-only) and
     return that ``ffmpeg.exe``.
+
+    The copy is staged and renamed rather than written straight into the target:
+    a download thread reading ``ffmpeg.exe`` while another one is still writing
+    it would see a truncated binary, and a half-written ``ffmpeg.exe`` passes the
+    size check only until the writer finishes.
     """
     import shutil as _shutil
 
@@ -116,12 +127,21 @@ def _ensure_ffmpeg_exe_named(binary: str) -> str:
         import tempfile
         target_dir = tempfile.gettempdir()
     target = os.path.join(target_dir, "ffmpeg.exe")
-    if (not os.path.isfile(target)
-            or os.path.getsize(target) != os.path.getsize(binary)):
-        try:
-            _shutil.copyfile(binary, target)
-        except OSError:
-            return binary
+    with _FFMPEG_COPY_LOCK:
+        if (not os.path.isfile(target)
+                or os.path.getsize(target) != os.path.getsize(binary)):
+            staged = os.path.join(
+                target_dir, f".ffmpeg-stage-{os.getpid()}-{threading.get_ident()}.exe"
+            )
+            try:
+                _shutil.copyfile(binary, staged)
+                os.replace(staged, target)
+            except OSError:
+                try:
+                    os.remove(staged)
+                except OSError:
+                    pass
+                return binary
     return target
 
 
@@ -138,9 +158,13 @@ def _ffmpeg_exe() -> str | None:
 
     # In a packaged build the bundled binary wins: it is the one that was
     # verified at build time, and it is the only one guaranteed to be there.
+    # ``ffmpeg/`` is where build.bat puts it, already named what yt-dlp wants,
+    # so the common case is found first and needs no copy at all.
     if getattr(sys, "frozen", False):
+        meipass = str(getattr(sys, "_MEIPASS", "") or "")
         for directory in (
-            getattr(sys, "_MEIPASS", "") or "",
+            os.path.join(meipass, "ffmpeg") if meipass else "",
+            meipass,
             os.path.dirname(os.path.abspath(sys.executable)),
         ):
             if directory:
@@ -174,7 +198,7 @@ _YTDLP_HINT = (
 
 
 # --- Inspection ---------------------------------------------------------------
-def _yt_dlp_json(url: str) -> dict:
+def _yt_dlp_json(url: str, cancel_check=None) -> dict:
     """Return ``yt-dlp --dump-json``'s info dict for one video.
 
     The probe goes through :func:`ytdlp.dump_info_json`, which in a bundled build
@@ -183,11 +207,13 @@ def _yt_dlp_json(url: str) -> dict:
     made inspecting the next video crawl behind a running job.
     """
     try:
-        stdout = dump_info_json(url, timeout=120)
+        stdout = dump_info_json(url, timeout=120, cancel_check=cancel_check)
     except YtdlpUnavailable as exc:
         raise RuntimeError(_YTDLP_HINT) from exc
     except YtdlpTimeout as exc:
         raise RuntimeError("Timed out inspecting the video with yt-dlp.") from exc
+    except YtdlpCancelled as exc:
+        raise RuntimeError("Inspection canceled.") from exc
     except YtdlpFailed as exc:
         raise RuntimeError(
             "Could not inspect the video with yt-dlp: "
@@ -281,6 +307,7 @@ def _option_from_combined(f: dict, cid: str, height: int) -> dict:
     ext = f.get("ext") or ""
     filesize = f.get("filesize") or f.get("filesize_approx") or 0
     fps = f.get("fps") or 0
+    format_id = str(f.get("format_id") or "").strip()
     label = f"{height}p · {_CODEC_LABEL[cid]}"
     if ext:
         label += f" · {ext}"
@@ -288,6 +315,14 @@ def _option_from_combined(f: dict, cid: str, height: int) -> dict:
         label += f" · {int(fps)}fps"
     if filesize:
         label += f" · {_human_size(int(filesize))}"
+    # A combined stream without a usable id is the one way a row can be on screen
+    # while nothing the user could click actually commits: fall back to a
+    # codec/height-constrained chain instead of rendering a selector that is
+    # empty at the download site.
+    selector = format_id or (
+        f"bestvideo[vcodec^={_CODEC_PREFIX[cid]}][height={height}]+bestaudio/"
+        + _audio_safe_fallback(cid, height)
+    )
     return {
         "codec": cid,
         "resolution": height,
@@ -297,7 +332,7 @@ def _option_from_combined(f: dict, cid: str, height: int) -> dict:
         "has_audio": True,
         "merge": False,
         "label": label,
-        "format_selector": f.get("format_id"),
+        "format_selector": selector,
     }
 
 
@@ -633,7 +668,7 @@ def _seconds(value: object) -> int:
     return int(value or 0)
 
 
-def inspect_video(url: str) -> dict:
+def inspect_video(url: str, *, cancel_check=None) -> dict:
     """Return video metadata + a codec×resolution selection matrix.
 
     Result shape::
@@ -655,7 +690,7 @@ def inspect_video(url: str) -> dict:
           "default_subtitle_track": str,            # "" means video only
         }
     """
-    info = _yt_dlp_json(url)
+    info = _yt_dlp_json(url, cancel_check=cancel_check)
     video_id = str(info.get("id") or "")
     title = info.get("title") or ""
     formats = info.get("formats") or []
@@ -695,7 +730,7 @@ def inspect_video(url: str) -> dict:
 
 
 # --- Playlists ----------------------------------------------------------------
-def _yt_dlp_flat_json(url: str) -> dict:
+def _yt_dlp_flat_json(url: str, cancel_check=None) -> dict:
     """Return a flat playlist enumeration as a dict.
 
     A flat enumeration resolves every entry without touching one video page per
@@ -704,11 +739,14 @@ def _yt_dlp_flat_json(url: str) -> dict:
     for a download that holds the in-process yt-dlp lock.
     """
     try:
-        stdout = dump_info_json(url, flat=True, timeout=180)
+        stdout = dump_info_json(
+            url, flat=True, timeout=180, cancel_check=cancel_check)
     except YtdlpUnavailable as exc:
         raise RuntimeError(_YTDLP_HINT) from exc
     except YtdlpTimeout as exc:
         raise RuntimeError("Timed out checking the playlist with yt-dlp.") from exc
+    except YtdlpCancelled as exc:
+        raise RuntimeError("Inspection canceled.") from exc
     except YtdlpFailed as exc:
         raise RuntimeError(
             "Could not check the playlist with yt-dlp: "
@@ -723,14 +761,14 @@ def _yt_dlp_flat_json(url: str) -> dict:
         raise RuntimeError("Could not parse yt-dlp's playlist output.") from exc
 
 
-def inspect_playlist(url: str) -> dict | None:
+def inspect_playlist(url: str, *, cancel_check=None) -> dict | None:
     """Return ``{"title", "uploader", "count", "entries": [...]}`` or ``None``.
 
     ``None`` means "not a playlist" — the caller inspects the URL as a single
     video instead. Entries carry only what a flat dump knows: id, title,
     duration and the URL to download.
     """
-    info = _yt_dlp_flat_json(url)
+    info = _yt_dlp_flat_json(url, cancel_check=cancel_check)
     if str(info.get("_type") or "") != "playlist":
         return None
     entries: list[dict] = []

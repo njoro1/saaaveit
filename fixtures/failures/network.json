@@ -1,0 +1,7 @@
+{
+  "code": "network",
+  "title": "The network gave up",
+  "detail": "HTTP Error 503 while fetching the video. The connection dropped mid-request.",
+  "remediation": "Check your connection (or proxy) and retry. A part-fetched file resumes where it stopped.",
+  "sourceLine": "ERROR: unable to connect to the server: Connection reset by peer"
+}

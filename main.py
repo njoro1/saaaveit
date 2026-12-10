@@ -11,7 +11,7 @@ _ROOT = os.path.dirname(os.path.abspath(__file__))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtCore import QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication, QIcon  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 
@@ -119,6 +119,10 @@ def main() -> int:
     if url:
         bridge.url = url
     engine.rootContext().setContextProperty("appBridge", bridge)
+    # Quit is the last chance to write: history, queue and geometry are all
+    # armed on debounce timers that die with the event loop, and a yt-dlp child
+    # started by a download outlives the window if nobody cancels it.
+    app.aboutToQuit.connect(bridge.shutdown)
 
     qml_file = _resource_path("ui", "qml", "Main.qml")
     engine.load(QUrl.fromLocalFile(os.path.abspath(qml_file)))
@@ -128,6 +132,11 @@ def main() -> int:
         for warning in warnings:
             logger.error("QML warning: %s", warning)
         return -1
+
+    # The window is up: check for a newer yt-dlp in the background. The updater
+    # is frozen-only and rate-limited, so source runs and repeated launches do
+    # no network work at all.
+    QTimer.singleShot(1500, bridge.checkYtdlpUpdate)
 
     return app.exec()
 

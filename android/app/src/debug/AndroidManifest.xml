@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Debug-only helper used by android/qa/harness.py on API 28 devices. -->
+    <application>
+        <service
+            android:name=".harness.HarnessAccessibilityService"
+            android:exported="true"
+            android:label="Saaaveit harness"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/harness_accessibility_service" />
+        </service>
+        <service
+            android:name=".harness.HarnessAccessibilityServiceAlt"
+            android:exported="true"
+            android:label="Saaaveit harness alt"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/harness_accessibility_service" />
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,7 @@
+{
+  "code": "unavailable",
+  "title": "This video is not available",
+  "detail": "This video is unavailable or private. The host says it is gone.",
+  "remediation": "It may be private, deleted, or region-locked. Double-check the URL, then try a video you know is public.",
+  "sourceLine": "ERROR: video unavailable"
+}

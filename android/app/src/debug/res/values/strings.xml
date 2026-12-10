@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Debug-only: shown in system accessibility settings. -->
+    <string name="harness_accessibility_description">Development-only helper that lets the automated test harness inspect this app\'s screens. It records nothing and performs no actions.</string>
+</resources>

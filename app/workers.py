@@ -8,8 +8,9 @@ identity check cannot work.
 from __future__ import annotations
 
 import json
+import threading
 
-from PySide6.QtCore import QObject, QRunnable, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QTimer, Signal, Slot
 
 from src import media_source
 
@@ -34,18 +35,35 @@ class InfoWorker(QRunnable):
         self.url = url
         self.token = token
         self.signals = InfoSignal()
+        self._canceled = threading.Event()
+
+    def cancel(self) -> None:
+        """Stop the probe at its next check; a late answer is never emitted."""
+        self._canceled.set()
+
+    def is_canceled(self) -> bool:
+        return self._canceled.is_set()
 
     @Slot()
     def run(self) -> None:
+        if self.is_canceled():
+            return
         try:
-            info = media_source.inspect_video(self.url)
+            info = media_source.inspect_video(
+                self.url, cancel_check=self.is_canceled)
+            if self.is_canceled():
+                return
             # QML cannot load remote images in the frozen build, so hand it a
             # cached local file instead ("" when the fetch fails).
             info["thumbnail"] = cache_thumbnail(
                 str(info.get("video_id") or ""), str(info.get("thumbnail") or "")
             )
+            if self.is_canceled():
+                return
             self.signals.done.emit(f"INFO:{self.token}|" + json.dumps(info))
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
+            if self.is_canceled():
+                return
             self.signals.done.emit(f"INFOERROR:{self.token}|{exc}")
 
 
@@ -62,15 +80,74 @@ class PlaylistWorker(QRunnable):
         self.url = url
         self.token = token
         self.signals = InfoSignal()
+        self._canceled = threading.Event()
+
+    def cancel(self) -> None:
+        self._canceled.set()
+
+    def is_canceled(self) -> bool:
+        return self._canceled.is_set()
+
+    @Slot()
+    def run(self) -> None:
+        if self.is_canceled():
+            return
+        try:
+            info = media_source.inspect_playlist(
+                self.url, cancel_check=self.is_canceled)
+            if self.is_canceled():
+                return
+            self.signals.done.emit(
+                f"PLAYLIST:{self.token}|" + json.dumps(info or {}))
+        except Exception as exc:  # noqa: BLE001 - surfaced to the user
+            if self.is_canceled():
+                return
+            self.signals.done.emit(f"PLAYLISTERROR:{self.token}|{exc}")
+
+
+class UpdateSignal(QObject):
+    done = Signal(str)
+
+
+class UpdateWorker(QRunnable):
+    """Check for a newer yt-dlp once and install it without touching the GUI.
+
+    The payload is a JSON status dict from ``src.ytdlp_update``; the bridge owns
+    the decision of what to show for it. ``busy`` is polled again just before the
+    replace so a binary is never swapped under a download that started meanwhile.
+    """
+
+    def __init__(self, settings=None, busy=None, force: bool = False) -> None:
+        super().__init__()
+        self.settings = settings
+        self.busy = busy
+        self.force = force
+        self.signals = UpdateSignal()
+        self._canceled = threading.Event()
+
+    def cancel(self) -> None:
+        self._canceled.set()
 
     @Slot()
     def run(self) -> None:
         try:
-            info = media_source.inspect_playlist(self.url)
-            self.signals.done.emit(
-                f"PLAYLIST:{self.token}|" + json.dumps(info or {}))
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.signals.done.emit(f"PLAYLISTERROR:{self.token}|{exc}")
+            from src import ytdlp_update
+
+            status = ytdlp_update.check_for_update(
+                force=self.force,
+                settings=self.settings,
+                busy=self.busy,
+            )
+            if self.is_canceled():
+                return
+            self.signals.done.emit(json.dumps(status))
+        except Exception as exc:  # noqa: BLE001 - a failed check must not kill a pool
+            if not self.is_canceled():
+                self.signals.done.emit(
+                    json.dumps({"state": "failed", "detail": str(exc)}))
+
+    def is_canceled(self) -> bool:
+        return self._canceled.is_set()
 
 
 class DownloadWorker(QRunnable):
@@ -106,13 +183,33 @@ class DownloadWorker(QRunnable):
         self.signals = DownloadSignal()
 
     def cancel(self) -> None:
+        """Ask the child to stop, and make it stop two seconds later.
+
+        ``terminate`` is only a request: a yt-dlp parked in a socket read can
+        ignore it, and an orphan keeps writing into the download folder after
+        the app has moved on. Waiting for the exit here would freeze the GUI
+        thread on every Cancel click, so the escalation is a timer.
+        """
         self.canceled = True
         proc = self.proc_ref.get("proc")
-        if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            return
+        QTimer.singleShot(2000, self.kill_child)
+
+    def kill_child(self) -> None:
+        """Force the child down if it is still running. Safe to call twice."""
+        proc = self.proc_ref.get("proc")
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _verify(self, path: str) -> str:
         """Warn (never fail) when the file differs from the requested format."""
@@ -162,6 +259,15 @@ class DownloadWorker(QRunnable):
                     proc_ref=self.proc_ref,
                     cancel_check=lambda: self.canceled,
                 )
+                if not path:
+                    # yt-dlp exited 0 without naming a file (an output template
+                    # that matched nothing on disk). Saying "Saved " and filing
+                    # no library row is worse than admitting it failed.
+                    raise RuntimeError(
+                        "The download finished but no file was found. Nothing "
+                        "was saved to the library - check that the download "
+                        "folder still exists and try again."
+                    )
                 warning = self._verify(path)
                 if warning:
                     self.signals.progress.emit(warning + "\n")

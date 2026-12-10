@@ -21,6 +21,10 @@ Item {
     default property alias content: body.data
 
     property int number: 1
+    // A substep keeps the number of the step it belongs to and adds a letter,
+    // e.g. "1b" for the playlist picker under Source. The dot is 28px, so the
+    // badge is short by design.
+    property string badge: ""
     property string title: ""
     property string note: ""
     property string state: "lock"
@@ -52,7 +56,8 @@ Item {
 
         Label {
             anchors.centerIn: parent
-            text: root.state === "done" ? "✓" : String(root.number)
+            text: root.state === "done" ? "✓"
+                : (root.badge !== "" ? root.badge : String(root.number))
             // Both fills are solid colour, so both take the ink token that is
             // legible on them - never `text`, never the hue of the fill.
             color: root.state === "done" ? Theme.statusOnFill
@@ -111,5 +116,6 @@ Item {
     }
 
     Accessible.role: Accessible.Section
-    Accessible.name: root.number + ". " + root.title
+    Accessible.name: (root.badge !== "" ? root.badge : String(root.number))
+                     + ". " + root.title
 }

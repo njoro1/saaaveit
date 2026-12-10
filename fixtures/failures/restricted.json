@@ -1,0 +1,7 @@
+{
+  "code": "restricted",
+  "title": "This video is gated",
+  "detail": "The host asked for credentials we do not have. Sign-in, age and bot checks all land here.",
+  "remediation": "It may need a sign-in, an older-age check, or a premium account. Open the link in your browser to confirm; this app never stores accounts.",
+  "sourceLine": "ERROR: Sign in to confirm you're not a bot"
+}

@@ -114,6 +114,23 @@ class QueueJob:
         parts = [p for p in (self.format_label, self.subtitle_label) if p]
         return " · ".join(parts) if parts else ""
 
+    @property
+    def retryable(self) -> bool:
+        """Whether this finished row still has work worth doing again.
+
+        A partial success counts: one leg saved and the other failed is exactly
+        the case where a retry is needed and re-fetching both would be wasteful.
+        A fully saved job is not retryable — its row is a record, not a task.
+        """
+        if not self.is_terminal:
+            return False
+        if self.state == DONE:
+            legs = (self.video_outcome, self.subtitle_outcome)
+            if FAILED in legs or CANCELLED in legs:
+                return True
+            return False
+        return True
+
     # ---------------------------------------------------------- persistence
     def to_dict(self) -> dict:
         return {

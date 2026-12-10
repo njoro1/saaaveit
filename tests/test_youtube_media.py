@@ -11,6 +11,7 @@ and stale ``.part`` files that turn a resumable download into a hard 403.
 """
 import json
 import os
+import sys
 import time
 
 import pytest
@@ -62,6 +63,30 @@ def info() -> dict:
     codecs, resolutions, matrix, best = _build_matrix(_formats())
     return {"codecs": codecs, "resolutions": resolutions, "matrix": matrix,
             "best": best}
+
+
+class TestMissingFormatIds:
+    """A combined stream yt-dlp reports without a usable id must not land the
+    form in a state where a row renders selectable but nothing can commit."""
+
+    def test_combined_without_format_id_gets_a_selector(self):
+        _, _, matrix, _ = media_source._build_matrix([
+            {"vcodec": "avc1.42001E", "acodec": "mp4a.40.2",
+             "height": 360, "tbr": 600, "ext": "mp4", "filesize": 40_000_000,
+             "fps": 30},
+        ])
+        opt = matrix["h264"][360]
+        assert opt["merge"] is False
+        assert opt["format_selector"], "a highlighted row must always be selectable"
+        assert "height=360" in opt["format_selector"]
+
+    def test_combined_with_blank_format_id_gets_a_selector(self):
+        _, _, matrix, _ = media_source._build_matrix([
+            {"format_id": "  ", "vcodec": "av01.0.13M.10", "acodec": "mp4a.40.2",
+             "height": 720, "tbr": 1000, "ext": "mp4", "filesize": 90_000_000,
+             "fps": 30},
+        ])
+        assert matrix["av1"][720]["format_selector"]
 
 
 class TestBuildMatrix:
@@ -612,6 +637,30 @@ class TestPackagedFfmpegNaming:
         first = media_source._ensure_ffmpeg_exe_named(str(odd))
         assert media_source._ensure_ffmpeg_exe_named(str(odd)) == first
 
+    def test_the_target_is_never_half_written(self, tmp_path, monkeypatch):
+        """A merge reading ``ffmpeg.exe`` must not see a copy in progress.
+
+        Downloads run on worker threads, so the staging copy lands under a
+        private name and is renamed onto the target rather than written into it.
+        """
+        import shutil as shutil_module
+
+        odd = self._fake_binary(tmp_path, "ffmpeg-win-x86_64-v7.1.exe", 4096)
+        target = tmp_path / "ffmpeg.exe"
+        real_copyfile = shutil_module.copyfile
+        target_whole = []
+
+        def spy(src, dst, *args, **kwargs):
+            target_whole.append(target.exists())
+            return real_copyfile(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(shutil_module, "copyfile", spy)
+        got = media_source._ensure_ffmpeg_exe_named(str(odd))
+        assert target_whole == [False], target_whole
+        assert os.path.basename(got).lower() == "ffmpeg.exe"
+        assert os.path.getsize(got) == 4096
+        assert not list(tmp_path.glob(".ffmpeg-stage-*")), "the staging file stayed"
+
     def test_stale_copy_is_refreshed(self, tmp_path):
         """A leftover ffmpeg.exe from an older build must be overwritten."""
         odd = self._fake_binary(tmp_path, "ffmpeg-win-x86_64-v7.1.exe", 4096)
@@ -640,6 +689,63 @@ class TestPackagedFfmpegNaming:
         assert media_source._ensure_ffmpeg_exe_named(str(odd)) == str(odd)
 
 
+class TestPackagedFfmpegLookup:
+    """Where a frozen build looks for ffmpeg, and what it is willing to copy.
+
+    build.bat stages the binary as ``_MEIPASS\\ffmpeg\\ffmpeg.exe`` precisely so
+    that nothing has to be duplicated at runtime: an 84 MB copy on a user's
+    first merge is a minute they did not agree to spend.
+    """
+
+    def _frozen(self, monkeypatch, meipass):
+        monkeypatch.setattr(media_source.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(
+            media_source.sys, "_MEIPASS", str(meipass), raising=False)
+        monkeypatch.setattr(
+            media_source.sys, "executable",
+            str(meipass.parent / "Saaaveit.exe"), raising=False)
+        monkeypatch.delenv("FFMPEG_BIN", raising=False)
+        monkeypatch.setattr(media_source.shutil, "which", lambda name: None)
+        # imageio_ffmpeg is excluded from the bundle: the lookup may not lean on
+        # the import to rescue it.
+        monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+
+    def test_the_staged_name_is_found_and_never_copied(self, tmp_path, monkeypatch):
+        meipass = tmp_path / "_internal"
+        staged = meipass / "ffmpeg"
+        staged.mkdir(parents=True)
+        binary = staged / "ffmpeg.exe"
+        binary.write_bytes(b"x" * 64)
+        self._frozen(monkeypatch, meipass)
+
+        assert media_source._ffmpeg_exe() == str(binary)
+        assert list(staged.iterdir()) == [binary], "a copy appeared beside the real one"
+
+    def test_the_staged_copy_beats_a_stray_elsewhere(self, tmp_path, monkeypatch):
+        meipass = tmp_path / "_internal"
+        (meipass / "ffmpeg").mkdir(parents=True)
+        staged = meipass / "ffmpeg" / "ffmpeg.exe"
+        staged.write_bytes(b"x" * 64)
+        stray = meipass / "ffmpeg-win-x86_64-v7.1.exe"
+        stray.write_bytes(b"y" * 64)
+        self._frozen(monkeypatch, meipass)
+
+        assert media_source._ffmpeg_exe() == str(staged)
+
+    def test_a_misnamed_bundle_is_still_made_usable(self, tmp_path, monkeypatch):
+        """The old layout keeps working: find it, then name it correctly."""
+        meipass = tmp_path / "_internal"
+        meipass.mkdir(parents=True)
+        odd = meipass / "ffmpeg-win-x86_64-v7.1.exe"
+        odd.write_bytes(b"x" * 64)
+        self._frozen(monkeypatch, meipass)
+
+        got = media_source._ffmpeg_exe()
+
+        assert os.path.basename(got).lower() == "ffmpeg.exe"
+        assert os.path.getsize(got) == 64
+
+
 class TestInspectVideoIdentity:
     """T4.1: inspect_video() carries thumbnail, duration, and uploader."""
 
@@ -650,7 +756,7 @@ class TestInspectVideoIdentity:
         return data
 
     def test_exposes_thumbnail_duration_and_uploader(self, monkeypatch):
-        monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url: self._info(
+        monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url, **k: self._info(
             thumbnail="https://example.com/t.jpg",
             duration=213.7,
             uploader="Some Channel",
@@ -661,13 +767,13 @@ class TestInspectVideoIdentity:
         assert result["uploader"] == "Some Channel"
 
     def test_channel_is_used_when_uploader_is_absent(self, monkeypatch):
-        monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url: self._info(
+        monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url, **k: self._info(
             channel="Fallback Channel"))
         result = media_source.inspect_video("https://example.com/v")
         assert result["uploader"] == "Fallback Channel"
 
     def test_missing_identity_keys_are_safe(self, monkeypatch):
-        monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url: self._info())
+        monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url, **k: self._info())
         result = media_source.inspect_video("https://example.com/v")
         assert result["thumbnail"] == ""
         assert result["duration"] == 0
@@ -680,7 +786,7 @@ class TestInspectVideoIdentity:
         lookup for a video whose formats were parsed perfectly.
         """
         for bad in (float("inf"), float("-inf"), float("nan"), "n/a", [1]):
-            monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url, b=bad: self._info(
+            monkeypatch.setattr(media_source, "_yt_dlp_json", lambda url, b=bad, **k: self._info(
                 duration=b, thumbnail="https://example.com/t.jpg"))
             result = media_source.inspect_video("https://example.com/v")
             assert result["duration"] == 0, bad

@@ -13,6 +13,23 @@ Rectangle {
     color: Theme.surface
 
     signal logRequested()
+    signal downloadRequested()
+
+    // A queue is only on the Download page, so the footer carries the fact
+    // that work is happening wherever the user is. It is a door back there.
+    readonly property string queueText: {
+        if (appBridge.queueCount === 0)
+            return ""
+        var parts = []
+        if (appBridge.downloadRunning)
+            parts.push("downloading")
+        if (appBridge.pendingCount > 0)
+            parts.push(appBridge.pendingCount + " waiting")
+        if (parts.length === 0)
+            parts.push(appBridge.queueCount
+                       + (appBridge.queueCount === 1 ? " job" : " jobs"))
+        return "Queue · " + parts.join(" · ")
+    }
 
     readonly property color stateColor: {
         if (appBridge.statusState === "failed") return Theme.error
@@ -52,6 +69,17 @@ Rectangle {
             color: Theme.textMuted
             font.pixelSize: Theme.fontSmall
             elide: Text.ElideRight
+        }
+
+        AppButton {
+            objectName: "chrome.queueIndicator"
+            visible: root.queueText !== ""
+            variant: "ghost"
+            small: true
+            iconName: "list"
+            text: root.queueText
+            tooltip: "Open the download queue"
+            onClicked: root.downloadRequested()
         }
 
         AppButton {

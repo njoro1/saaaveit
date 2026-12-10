@@ -1,0 +1,7 @@
+{
+  "code": "throttled",
+  "title": "The service is rate-limiting requests",
+  "detail": "HTTP Error 429: Too Many Requests while fetching subtitle tracks.",
+  "remediation": "Wait a few minutes before retrying. Repeated 429s mean this network is being throttled — retry just the failed leg instead of the whole job, and avoid starting several downloads at once.",
+  "sourceLine": "ERROR: [youtube] Unable to download subtitle: HTTP Error 429: Too Many Requests"
+}
