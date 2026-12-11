@@ -5,13 +5,12 @@ name: Android CI
 # ktlintCheck, licenceCheck). The test suites are authored in-repo but run
 # locally / on device by maintainers; this workflow intentionally does not
 # execute them.
+#
+# Triggers: pull requests and manual dispatch only — deliberately no push
+# trigger, so CI does not run on every push to master/main.
 # ---------------------------------------------------------------------------
 
 on:
-  push:
-    branches:
-      - master
-      - main
   pull_request:
     branches:
       - master
